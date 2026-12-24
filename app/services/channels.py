@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.provider import AIUnavailableError, chat_completion_with_retry
+from app.services.secrets import read_api_key
 from app.storage.models import Account, AIAgent, ChannelAnalysis, ChannelBinding
 
 
@@ -259,7 +260,7 @@ async def analyze_channel_post(
     if not account.ai_enabled:
         raise AIUnavailableError("ИИ для аккаунта выключен.")
     agent = await session.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-    if not agent or not agent.enabled or not agent.api_key.strip():
+    if not agent or not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("Назначенный ИИ-агент выключен или не настроен.")
     if not agent.base_url.strip() or not agent.model.strip():
         raise AIUnavailableError("У ИИ-агента не заполнены Base URL или модель.")
@@ -282,7 +283,7 @@ async def analyze_channel_post(
         channel_learning_prompt=channel.learning_prompt,
     )
 
-    client = AsyncOpenAI(api_key=agent.api_key, base_url=agent.base_url, timeout=agent.timeout_seconds)
+    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds)
     prompt = build_channel_analysis_prompt(style, reply_requested=reply_requested)
     try:
         user_content = build_channel_analysis_user_content(
@@ -351,12 +352,12 @@ async def learn_channel_style(client, *, account: Account, channel: ChannelBindi
     from app.storage.db import SessionFactory
     async with SessionFactory() as db:
         agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-        if not agent or not agent.enabled or not agent.api_key.strip():
+        if not agent or not agent.enabled or not read_api_key(agent).strip():
             raise AIUnavailableError("Назначенный ИИ-агент выключен или не настроен.")
         if not agent.base_url.strip() or not agent.model.strip():
             raise AIUnavailableError("У ИИ-агента не заполнены Base URL или модель.")
         agent_values = {
-            "api_key": agent.api_key, "base_url": agent.base_url,
+            "api_key": read_api_key(agent), "base_url": agent.base_url,
             "model": agent.model, "timeout_seconds": agent.timeout_seconds,
         }
     entity = await client.get_entity(channel.channel_id)

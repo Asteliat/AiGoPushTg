@@ -1,5 +1,16 @@
 name: aigopushtg
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# One image for every Python service: compose builds it once instead of four times.
+x-app: &app
+  build: .
+  image: aigopushtg:local
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -14,6 +25,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    logging: *logging
     networks: [internal]
   redis:
     image: redis:7-alpine
@@ -25,15 +37,34 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    logging: *logging
+    networks: [internal]
+  captcha-solver:
+    build:
+      context: .
+      dockerfile: captcha-solver/Dockerfile
+    image: aigopushtg-captcha-solver:local
+    restart: unless-stopped
+    environment:
+      PORT: "8081"
+      CAPTCHA_MODEL_PATH: /opt/captcha-solver/models/common_old.onnx
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging: *logging
     networks: [internal]
   migrate:
-    build: .
+    <<: *app
     command: ["python", "-m", "app.storage.migrate"]
     env_file: .env
     environment:
       DATABASE_URL: $DATABASE_URL
     depends_on:
       postgres: {condition: service_healthy}
+    logging: *logging
     networks: [internal]
   backup:
     image: postgres:17-alpine
@@ -45,6 +76,7 @@ services:
       PGDATABASE: aigopushtg
     volumes:
       - ./backups:/backups
+      - app_data:/data:ro
     command:
       - sh
       - -c
@@ -54,20 +86,31 @@ services:
           stamp=$$(date -u +%Y%m%dT%H%M%SZ)
           tmp="/backups/aigopushtg-$$stamp.dump.tmp"
           out="/backups/aigopushtg-$$stamp.dump"
-          if pg_dump -Fc -f "$$tmp" && mv "$$tmp" "$$out"; then
+          if pg_dump -Fc -f "$$tmp" && test -s "$$tmp" && pg_restore --list "$$tmp" > /dev/null && mv "$$tmp" "$$out"; then
             chmod 600 "$$out"
             find /backups -maxdepth 1 -type f -name 'aigopushtg-*.dump' -mtime +14 -delete
           else
             rm -f "$$tmp"
             echo "Database backup failed" >&2
           fi
+          if [ -d /data/sessions ]; then
+            sessions="/backups/sessions-$$stamp.tar.gz"
+            if tar -czf "$$sessions.tmp" -C /data sessions && test -s "$$sessions.tmp" && mv "$$sessions.tmp" "$$sessions"; then
+              chmod 600 "$$sessions"
+              find /backups -maxdepth 1 -type f -name 'sessions-*.tar.gz' -mtime +14 -delete
+            else
+              rm -f "$$sessions.tmp"
+              echo "Session backup failed" >&2
+            fi
+          fi
           sleep 86400
         done
     depends_on:
       postgres: {condition: service_healthy}
+    logging: *logging
     networks: [internal]
   bot:
-    build: .
+    <<: *app
     restart: unless-stopped
     command: ["python", "-m", "app.bot.main"]
     env_file: .env
@@ -75,14 +118,16 @@ services:
       DATABASE_URL: $DATABASE_URL
       REDIS_URL: $REDIS_URL
       DATA_DIR: /data
+      CAPTCHA_SOLVER_URL: http://captcha-solver:8081
     volumes: [app_data:/data]
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+    logging: *logging
     networks: [internal]
   api:
-    build: .
+    <<: *app
     restart: unless-stopped
     command: ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8080"]
     env_file: .env
@@ -92,10 +137,17 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/ready', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
     ports: ["127.0.0.1:8080:8080"]
+    logging: *logging
     networks: [internal]
   worker:
-    build: .
+    <<: *app
     restart: unless-stopped
     command: ["python", "-m", "app.workers.main"]
     env_file: .env
@@ -103,11 +155,15 @@ services:
       DATABASE_URL: $DATABASE_URL
       REDIS_URL: $REDIS_URL
       DATA_DIR: /data
+      CAPTCHA_SOLVER_URL: http://captcha-solver:8081
     volumes: [app_data:/data]
+    # Releasing Telegram session leases and disconnecting clients takes time.
+    stop_grace_period: 45s
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
+    logging: *logging
     networks: [internal]
 volumes:
   postgres_data:

@@ -8,6 +8,7 @@ from app.storage.db import engine
 
 async def main() -> None:
     cfg = get_settings()
+    cfg.validate_production()
     logging.basicConfig(level=cfg.log_level.upper())
     if not cfg.bot_token:
         raise RuntimeError("BOT_TOKEN не задан в .env")

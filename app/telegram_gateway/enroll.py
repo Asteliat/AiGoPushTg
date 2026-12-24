@@ -5,7 +5,8 @@ import re
 from telethon import TelegramClient
 from sqlalchemy import select
 from app.settings import get_settings
-from app.storage.db import SessionFactory, init_db
+from app.storage.db import SessionFactory
+from app.storage.migrate import upgrade_database
 from app.storage.models import Account
 from app.telegram_gateway.session import configure_telethon_sqlite_session
 
@@ -44,6 +45,6 @@ async def main() -> None:
 
 if __name__ == "__main__":
     async def run() -> None:
-        await init_db()
+        await upgrade_database()
         await main()
     asyncio.run(run())

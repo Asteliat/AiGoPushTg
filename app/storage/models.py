@@ -392,3 +392,23 @@ class AutomationInviteConsent(Base):
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
+
+# Indexes the runtime queries rely on. They were created by the previous hand-written
+# migration list; declaring them here keeps the models and the database in step.
+Index("ix_chat_bindings_account_enabled", ChatBinding.account_id, ChatBinding.enabled)
+Index("ix_channel_bindings_account_enabled", ChannelBinding.account_id, ChannelBinding.enabled)
+Index("ix_channel_bindings_learning", ChannelBinding.account_id, ChannelBinding.learning_status)
+Index(
+    "ix_channel_analyses_account_created",
+    ChannelAnalysis.account_id,
+    ChannelAnalysis.created_at.desc(),
+)
+Index("ix_channel_post_states_due", ChannelPostState.status, ChannelPostState.next_retry_at)
+Index(
+    "ix_notification_outbox_due",
+    OutboxNotification.status,
+    OutboxNotification.next_retry_at,
+    OutboxNotification.created_at,
+)
+Index("ix_automation_recipients_task_id", AutomationTaskRecipient.task_id)
+

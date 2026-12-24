@@ -16,6 +16,7 @@ from app.bot.core import prompt_message
 from app.bot.core import router
 from app.bot.navigation import cancel_return_for
 from app.services.ai_responses import global_ai_enabled
+from app.services.secrets import encrypt_secret, encryption_available, read_api_key
 from app.storage.db import SessionFactory
 from app.storage.models import AIAgent
 from app.storage.models import Account
@@ -220,7 +221,7 @@ async def agent_timeout(m, state):
         a = AIAgent(
             name=d["name"],
             base_url=d["url"],
-            api_key=d["key"],
+            api_key=encrypt_secret(d["key"]),
             model=d["model"],
             timeout_seconds=int(v),
             is_default=not has,
@@ -282,8 +283,14 @@ async def agent_view(c, agent_id: int | None = None):
             await c.answer("Агент не найден", show_alert=True)
             return
         assigned = list((await db.scalars(select(Account).where(Account.ai_agent_id == aid))).all())
-    masked = ("•" * min(12, len(a.api_key))) if a.api_key else "не задан"
-    txt = f"🤖 {a.name}\nСтатус: {'включён' if a.enabled else 'выключен'}\nПо умолчанию: {'да' if a.is_default else 'нет'}\nBase URL: {a.base_url}\nМодель: {a.model}\nAPI-ключ: {masked}\nТайм-аут: {a.timeout_seconds} сек.\nАккаунты: {', '.join('#' + str(x.id) for x in assigned) or 'нет'}"
+    key = read_api_key(a)
+    masked = ("•" * min(12, len(key))) if key else "не задан"
+    storage_note = (
+        ""
+        if encryption_available()
+        else "\n⚠️ PROXY_ENCRYPTION_KEY не задан: API-ключ хранится в открытом виде."
+    )
+    txt = f"🤖 {a.name}\nСтатус: {'включён' if a.enabled else 'выключен'}\nПо умолчанию: {'да' if a.is_default else 'нет'}\nBase URL: {a.base_url}\nМодель: {a.model}\nAPI-ключ: {masked}\nТайм-аут: {a.timeout_seconds} сек.\nАккаунты: {', '.join('#' + str(x.id) for x in assigned) or 'нет'}{storage_note}"
     buttons = [
         [(("⏸ Отключить агента" if a.enabled else "▶️ Включить агента"), f"agent:toggle:{aid}")],
         [("⭐ По умолчанию", f"agent:default:{aid}")],
@@ -409,6 +416,8 @@ async def agent_edit_save(m, state):
         if not a:
             await finish_prompt(m, state, "Агент не найден.")
             return
+        if attr == "api_key":
+            v = encrypt_secret(v)
         setattr(a, attr, v)
         await db.commit()
     await finish_prompt(

@@ -11,6 +11,7 @@ from sqlalchemy import select
 from telethon import events
 
 from app.ai.provider import summarize_chat_context
+from app.services.secrets import read_api_key
 from app.storage.db import SessionFactory
 from app.storage.models import AIAgent, Account, ChannelBinding, ChatBinding
 from app.workers import redis_keys
@@ -39,7 +40,7 @@ async def finalize_learning_buffer(
                 return
             if samples:
                 agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-                if not agent or not agent.enabled or not agent.api_key.strip():
+                if not agent or not agent.enabled or not read_api_key(agent).strip():
                     agent = await db.scalar(select(AIAgent).where(
                         AIAgent.enabled.is_(True), AIAgent.is_default.is_(True)
                     ).order_by(AIAgent.id))
@@ -47,7 +48,7 @@ async def finalize_learning_buffer(
                     agent = await db.scalar(select(AIAgent).where(
                         AIAgent.enabled.is_(True)
                     ).order_by(AIAgent.id))
-                if agent and agent.api_key.strip():
+                if agent and read_api_key(agent).strip():
                     account.learning_prompt = await summarize_chat_context(agent=agent, messages=samples)
                     account.learning_completed_at = datetime.now(timezone.utc)
                     summary_saved = True
@@ -217,7 +218,7 @@ async def run_learning(*, redis, send_log, aid: int, client) -> None:
                     return
                 if samples:
                     agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-                    if not agent or not agent.enabled or not agent.api_key.strip():
+                    if not agent or not agent.enabled or not read_api_key(agent).strip():
                         agent = await db.scalar(
                             select(AIAgent).where(
                                 AIAgent.enabled.is_(True),

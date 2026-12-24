@@ -6,14 +6,10 @@ old 🛡 notification spam. A prompt is processed only when it replies to our me
 mentions our account or addresses it by name, and then the matching inline button is
 pressed once (with Redis de-duplication and a per-chat cooldown).
 
-Two variants are handled: a button inside the group, and the "open this bot and press
-Start" flow — for the second one the watcher sends ``/start`` (with the deep-link
-payload the group bot provided) to the verification bot and presses the button it
-answers with.
-
-Everything that is not "press this button" (typing a captcha answer, external captcha
-services, web forms) is intentionally out of scope: those prompts are reported to the
-operator instead of being guessed.
+Three variants are handled: a button inside the group, the "open this bot and press
+Start" flow, and captchas that need an answer — a typed reply, an ordinal button or an
+image. Answers come from the local captcha-solver service; when it is not configured
+or not confident, the prompt is reported to the operator instead of being guessed.
 """
 
 from __future__ import annotations
@@ -26,6 +22,17 @@ from dataclasses import dataclass
 from telethon import events
 from telethon.errors import FloodWaitError
 
+from app.services.captcha import (
+    asks_for_personal_data,
+    clean_answer,
+    find_pressable_button,
+    format_captcha_log,
+    ordinal_index,
+    pressable_options,
+    wait_seconds,
+)
+from app.services.captcha_client import CaptchaSolverClient, CaptchaSolverError
+from app.services.captcha_settings import read_captcha_mode
 from app.services.challenge_monitor import (
     ChallengeMode,
     extract_button_labels,
@@ -41,6 +48,7 @@ from app.services.challenge_targets import (
     extract_bot_target,
     looks_like_verified_reply,
 )
+from app.settings import get_settings
 from app.storage.models import Account
 from app.workers import redis_keys
 
@@ -79,7 +87,7 @@ class AccountIdentity:
 
 
 class ChallengeWatcher:
-    """Presses verification buttons for one connected account."""
+    """Presses verification buttons and answers captchas for one connected account."""
 
     def __init__(
         self,
@@ -166,6 +174,10 @@ class ChallengeWatcher:
         rows, button_urls = self._button_state(message)
         target = solve_verification(rows, body)
         if target is None:
+            ordinal = ordinal_index(body)
+            if ordinal is not None:
+                target = self._ordinal_target(rows, ordinal)
+        if target is None:
             bot_target = extract_bot_target(
                 text=body, button_urls=button_urls, button_labels=labels
             )
@@ -173,6 +185,10 @@ class ChallengeWatcher:
                 await self._pass_in_bot_chat(
                     event, identity, bot_target, chat_title, sender_name, labels
                 )
+                return
+            if await self._answer_captcha(
+                event, identity, message, body, rows, chat_title, sender_name
+            ):
                 return
             await self._send_log(
                 format_failed_log(
@@ -189,6 +205,7 @@ class ChallengeWatcher:
 
         row_index, column_index = target
         button_text = rows[row_index][column_index]
+        await self._wait_if_asked(body, chat_id)
         failure = await self._press(message, row_index, column_index)
         if failure is None:
             self._logger.info(
@@ -220,6 +237,207 @@ class ChallengeWatcher:
             ),
             category="errors",
         )
+
+    # ------------------------------------------------------------------ captchas
+
+    def _solver(self) -> CaptchaSolverClient | None:
+        """The captcha solver, or ``None`` when the service is not configured."""
+        cfg = get_settings()
+        if not cfg.captcha_solver_url.strip():
+            return None
+        return CaptchaSolverClient(
+            url=cfg.captcha_solver_url,
+            timeout=cfg.captcha_solver_timeout,
+            min_confidence=cfg.captcha_min_confidence,
+        )
+
+    async def _captcha_mode(self) -> ChallengeMode:
+        """Captcha mode; a storage failure must never turn into an answer."""
+        try:
+            return await read_captcha_mode()
+        except Exception:
+            self._logger.warning(
+                "Could not read the captcha mode; captchas stay unanswered", exc_info=True
+            )
+            return ChallengeMode.OFF
+
+    async def _answer_captcha(
+        self,
+        event,
+        identity: AccountIdentity,
+        message,
+        body: str,
+        rows: list[list[str]],
+        chat_title: str,
+        sender_name: str,
+    ) -> bool:
+        """Answer a captcha in the group; True when the prompt was handled."""
+        solver = self._solver()
+        if solver is None:
+            return False
+
+        mode = await self._captcha_mode()
+        if mode is ChallengeMode.OFF:
+            return False
+        if mode is ChallengeMode.NOTIFY:
+            await self._send_log(
+                format_captcha_log(
+                    account_id=identity.account_id,
+                    account_name=identity.name,
+                    chat_title=chat_title,
+                    sender_name=sender_name,
+                    prompt=body,
+                    reason="режим «только уведомлять»: ответ не отправлен",
+                ),
+                category="main",
+            )
+            return True
+        if asks_for_personal_data(body):
+            await self._send_log(
+                format_captcha_log(
+                    account_id=identity.account_id,
+                    account_name=identity.name,
+                    chat_title=chat_title,
+                    sender_name=sender_name,
+                    prompt=body,
+                    reason="капча запрашивает личные данные — ответ не отправлен",
+                ),
+                category="errors",
+            )
+            return True
+
+        options = pressable_options(rows)
+        answer = await self._solve_message(solver, message, body, options)
+        if answer is None:
+            return False
+        await self._wait_if_asked(body, int(event.chat_id or 0))
+
+        if options:
+            choice = find_pressable_button(rows, answer.answer)
+            if choice is None:
+                return False
+            failure = await self._press(message, choice[0], choice[1])
+            if failure is None:
+                await self._send_log(
+                    format_solved_log(
+                        account_id=identity.account_id,
+                        account_name=identity.name,
+                        chat_title=chat_title,
+                        sender_name=sender_name,
+                        button_text=answer.answer,
+                    ),
+                    category="main",
+                )
+                return True
+            await self._send_log(
+                format_failed_log(
+                    account_id=identity.account_id,
+                    account_name=identity.name,
+                    chat_title=chat_title,
+                    sender_name=sender_name,
+                    reason=failure,
+                    button_labels=[answer.answer],
+                ),
+                category="errors",
+            )
+            return True
+
+        text = clean_answer(answer.answer)
+        if text is None:
+            return False
+        failure = await self._send_answer(event, text)
+        if failure is None:
+            self._logger.info(
+                "Answered captcha: account=%s chat=%s solver=%s confidence=%.2f",
+                identity.account_id,
+                event.chat_id,
+                answer.solver,
+                answer.confidence,
+            )
+            await self._send_log(
+                format_solved_log(
+                    account_id=identity.account_id,
+                    account_name=identity.name,
+                    chat_title=chat_title,
+                    sender_name=sender_name,
+                    button_text=f"ответ «{text}»",
+                ),
+                category="main",
+            )
+            return True
+        await self._send_log(
+            format_failed_log(
+                account_id=identity.account_id,
+                account_name=identity.name,
+                chat_title=chat_title,
+                sender_name=sender_name,
+                reason=failure,
+                button_labels=[],
+            ),
+            category="errors",
+        )
+        return True
+
+    async def _solve_message(self, solver: CaptchaSolverClient, message, body: str, options):
+        """Ask the solver about a prompt, preferring the image when there is one."""
+        image = await self._download_image(message)
+        try:
+            if image is not None:
+                answer = await solver.solve_image(image, options)
+                if answer is not None:
+                    return answer
+            return await solver.solve_text(body, options)
+        except CaptchaSolverError as exc:
+            self._logger.warning("Captcha solver unavailable: %s", exc)
+            return None
+
+    @staticmethod
+    async def _download_image(message) -> bytes | None:
+        """Bytes of a photo or image document attached to a message, if any."""
+        document = getattr(message, "document", None)
+        mime = str(getattr(document, "mime_type", "") or "")
+        if not getattr(message, "photo", None) and not mime.startswith("image/"):
+            return None
+        download = getattr(message, "download_media", None)
+        if download is None:
+            return None
+        try:
+            data = await asyncio.wait_for(
+                download(file=bytes), timeout=_BOT_REQUEST_TIMEOUT_SECONDS
+            )
+        except Exception:
+            return None
+        return bytes(data) if isinstance(data, (bytes, bytearray)) else None
+
+    @staticmethod
+    async def _send_answer(event, text: str) -> str | None:
+        """Reply to the verification message with a typed answer."""
+        try:
+            await asyncio.wait_for(event.reply(text), timeout=_BOT_REQUEST_TIMEOUT_SECONDS)
+        except FloodWaitError as exc:
+            return f"Telegram ограничил отправку ответа: подождать {int(getattr(exc, 'seconds', 0))} с"
+        except asyncio.TimeoutError:
+            return f"ответ не отправился за {_BOT_REQUEST_TIMEOUT_SECONDS} с"
+        except Exception as exc:
+            return f"{type(exc).__name__}: {str(exc)[:220]}"
+        return None
+
+    @staticmethod
+    def _ordinal_target(rows: list[list[str]], ordinal: int) -> tuple[int, int] | None:
+        """Position of the N-th pressable button, counting from one."""
+        options = pressable_options(rows)
+        if ordinal < 1 or ordinal > len(options):
+            return None
+        return find_pressable_button(rows, options[ordinal - 1])
+
+    async def _wait_if_asked(self, body: str, chat_id: int) -> None:
+        """Honour a "wait N seconds" instruction before answering."""
+        delay = wait_seconds(body)
+        if delay:
+            self._logger.info("Waiting %s s before answering in chat %s", delay, chat_id)
+            await asyncio.sleep(delay)
+
+    # ----------------------------------------------------------- verification bot
 
     async def _pass_in_bot_chat(
         self,
@@ -275,11 +493,11 @@ class ChallengeWatcher:
     async def _start_verification_bot(
         self, client, target: BotVerificationTarget
     ) -> str | None:
-        """Send ``/start`` to the bot and press its verification button.
+        """Send ``/start`` to the bot, then press its button or answer its question.
 
         Returns ``None`` when the bot confirmed the account, or a short failure
         reason for the operator. Only ``/start`` (with the deep-link payload the
-        group bot provided) is ever sent: no answers are guessed.
+        group bot provided) and answers produced by the captcha solver are sent.
         """
         try:
             entity = await asyncio.wait_for(
@@ -315,11 +533,68 @@ class ChallengeWatcher:
         if rows:
             choice = solve_verification(rows, reply_text)
             if choice is None:
+                choice = await self._captcha_button_choice(reply, rows, reply_text)
+            if choice is None:
                 return f"бот {target.mention} просит выбрать вариант, который не распознан"
             return await self._press(reply, choice[0], choice[1])
         if looks_like_verified_reply(reply_text):
             return None
-        return f"бот {target.mention} ответил без кнопки проверки — нужен оператор"
+        handled, reason = await self._answer_in_bot_chat(client, entity, reply, rows, reply_text)
+        if not handled:
+            return f"бот {target.mention} ответил без кнопки проверки — нужен оператор"
+        return reason
+
+    async def _captcha_button_choice(self, reply, rows, reply_text: str):
+        """Pick the button that answers a captcha shown in the bot's reply."""
+        solver = self._solver()
+        if solver is None or await self._captcha_mode() is not ChallengeMode.AUTO:
+            return None
+        if asks_for_personal_data(reply_text):
+            return None
+        options = pressable_options(rows)
+        answer = await self._solve_message(solver, reply, reply_text, options)
+        if answer is None:
+            return None
+        return find_pressable_button(rows, answer.answer)
+
+    async def _answer_in_bot_chat(
+        self, client, entity, reply, rows, reply_text: str
+    ) -> tuple[bool, str | None]:
+        """Type the answer to a bot's question and wait for its verdict.
+
+        Returns ``(handled, failure_reason)``: ``handled`` is False when no answer
+        could be produced at all, and ``failure_reason`` is ``None`` only when the
+        bot confirmed the account.
+        """
+        solver = self._solver()
+        if solver is None or await self._captcha_mode() is not ChallengeMode.AUTO:
+            return False, None
+        if asks_for_personal_data(reply_text):
+            return True, "бот запрашивает личные данные — ответ не отправлен"
+        options = pressable_options(rows)
+        answer = await self._solve_message(solver, reply, reply_text, options)
+        if answer is None:
+            return False, None
+        text = clean_answer(answer.answer)
+        if text is None:
+            return False, None
+        try:
+            sent = await asyncio.wait_for(
+                client.send_message(entity, text), timeout=_BOT_REQUEST_TIMEOUT_SECONDS
+            )
+        except FloodWaitError as exc:
+            return True, f"Telegram ограничил отправку ответа: подождать {int(getattr(exc, 'seconds', 0))} с"
+        except asyncio.TimeoutError:
+            return True, f"ответ не отправился боту за {_BOT_REQUEST_TIMEOUT_SECONDS} с"
+        except Exception as exc:
+            return True, f"не удалось отправить ответ боту: {type(exc).__name__}: {str(exc)[:160]}"
+
+        confirm = await self._wait_for_bot_reply(client, entity, int(getattr(sent, "id", 0)))
+        if confirm is None:
+            return True, f"бот не подтвердил ответ за {_BOT_REPLY_TIMEOUT_SECONDS} с"
+        if looks_like_verified_reply(str(getattr(confirm, "message", "") or "")):
+            return True, None
+        return True, "бот не подтвердил ответ — проверить вручную"
 
     async def _wait_for_bot_reply(self, client, entity, after_message_id: int):
         """Poll for the first bot message newer than our ``/start``."""

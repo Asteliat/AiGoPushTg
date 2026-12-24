@@ -2,6 +2,9 @@ from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_PLACEHOLDER_API_KEY = "generate-a-long-random-secret"
+_PLACEHOLDER_PASSWORD = "change-me-before-deploy"
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore", env_ignore_empty=True)
     bot_token: str = ""
@@ -21,10 +24,34 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = 45.0
     proxy_encryption_key: str = ""
     log_chat_id: int = 0
+    # Local captcha-solver service. Empty means captchas are never answered.
+    captcha_solver_url: str = ""
+    captcha_solver_timeout: float = 8.0
+    captcha_min_confidence: float = 0.55
 
     @property
     def admin_id_set(self) -> set[int]:
         return {int(x.strip()) for x in self.admin_ids.split(",") if x.strip().isdigit()}
+
+    def validate_production(self) -> None:
+        """Refuse to start a production deployment on missing or example values."""
+        if self.app_env.strip().casefold() != "production":
+            return
+        problems: list[str] = []
+        if not self.bot_token.strip():
+            problems.append("BOT_TOKEN")
+        if not self.admin_id_set:
+            problems.append("ADMIN_IDS")
+        if not self.telegram_api_id or not self.telegram_api_hash.strip():
+            problems.append("TELEGRAM_API_ID/TELEGRAM_API_HASH")
+        if not self.api_secret_key.strip() or self.api_secret_key == _PLACEHOLDER_API_KEY:
+            problems.append("API_SECRET_KEY")
+        if _PLACEHOLDER_PASSWORD in self.database_url:
+            problems.append("DATABASE_URL (пароль из примера)")
+        if problems:
+            raise RuntimeError(
+                "Не заданы обязательные настройки для production: " + ", ".join(problems)
+            )
 
 @lru_cache
 def get_settings() -> Settings:

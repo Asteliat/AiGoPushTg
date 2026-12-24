@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import hmac
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import get_settings
@@ -15,6 +15,7 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     cfg = get_settings()
+    cfg.validate_production()
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     (cfg.data_dir / "sessions").mkdir(parents=True, exist_ok=True)
     yield
@@ -33,6 +34,16 @@ async def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    return {"status": "ok", "service": "aigopushtg-api"}
+
+
+@app.get("/ready")
+async def ready(session: AsyncSession = Depends(get_session)) -> dict[str, str]:
+    """Readiness: the API is usable only when the database answers."""
+    try:
+        await session.execute(text("SELECT 1"))
+    except Exception as exc:  # noqa: BLE001 - any driver error means "not ready"
+        raise HTTPException(status_code=503, detail="База данных недоступна.") from exc
     return {"status": "ok", "service": "aigopushtg-api"}
 
 

@@ -13,3 +13,6 @@ sessions/
 *.session
 *.session-journal
 backups/
+# Rust captcha solver: build artefacts and the downloaded OCR model
+captcha-solver/target/
+captcha-solver/models/*.onnx

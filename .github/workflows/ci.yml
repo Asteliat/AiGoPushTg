@@ -7,6 +7,21 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: aigopushtg
+          POSTGRES_USER: aigopushtg
+          POSTGRES_PASSWORD: ci-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql+asyncpg://aigopushtg:ci-password@localhost:5432/aigopushtg
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,5 +30,22 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: pip install -e ".[dev]"
-      - run: ruff check app tests --select F
+      - run: ruff check app tests --select F,E9
       - run: pytest -q
+      # The schema is applied on every deploy, so it is applied here too.
+      - name: Apply the database schema
+        run: python -m app.storage.migrate
+  captcha-solver:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: captcha-solver
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch the OCR model
+        run: python ../scripts/fetch_ocr_model.py models
+      - run: cargo test --locked

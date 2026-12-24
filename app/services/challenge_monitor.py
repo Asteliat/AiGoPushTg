@@ -180,8 +180,13 @@ def find_verification_emoji(prompt_text: str | None) -> str | None:
     return None
 
 
-def _is_destructive(label: str) -> bool:
+def is_destructive_label(label: str) -> bool:
+    """True for buttons that cancel, report or leave: they are never pressed."""
     return bool(_DESTRUCTIVE_BUTTON.search(label))
+
+
+def _is_destructive(label: str) -> bool:
+    return is_destructive_label(label)
 
 
 def _number_token(label: str) -> str | None:

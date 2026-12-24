@@ -14,6 +14,7 @@ from app.bot.core import prompt_message
 from app.bot.core import router
 from app.bot.navigation import cancel_return_for
 from app.services.ai_responses import global_ai_enabled
+from app.services.secrets import read_api_key
 from app.storage.db import SessionFactory
 from app.storage.models import AIAgent
 from app.storage.models import Account
@@ -397,17 +398,17 @@ async def acc_learning_start(c):
             await c.answer("Сначала включите глобальный ИИ", show_alert=True)
             return
         agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-        if not agent or not agent.enabled or not agent.api_key.strip():
+        if not agent or not agent.enabled or not read_api_key(agent).strip():
             agent = await db.scalar(
                 select(AIAgent)
                 .where(AIAgent.enabled.is_(True), AIAgent.is_default.is_(True))
                 .order_by(AIAgent.id)
             )
-        if not agent or not agent.enabled or not agent.api_key.strip():
+        if not agent or not agent.enabled or not read_api_key(agent).strip():
             agent = await db.scalar(
                 select(AIAgent).where(AIAgent.enabled.is_(True)).order_by(AIAgent.id)
             )
-        if not agent or not agent.api_key.strip():
+        if not agent or not read_api_key(agent).strip():
             await c.answer("Настройте включённого ИИ-агента с API-ключом", show_alert=True)
             return
         account.learning_status = "training"

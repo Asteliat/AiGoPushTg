@@ -4,7 +4,8 @@ import asyncio
 from telethon import TelegramClient
 from sqlalchemy import select
 from app.settings import get_settings
-from app.storage.db import SessionFactory, init_db
+from app.storage.db import SessionFactory
+from app.storage.migrate import upgrade_database
 from app.storage.models import Account, ChatBinding
 from app.telegram_gateway.proxy import telethon_proxy
 from app.telegram_gateway.session import configure_telethon_sqlite_session
@@ -16,7 +17,7 @@ async def main() -> None:
     parser.add_argument("--disable", action="store_true", help="Stop monitoring this selected dialog")
     args = parser.parse_args()
     cfg = get_settings()
-    await init_db()
+    await upgrade_database()
     async with SessionFactory() as db:
         account = await db.get(Account, args.account_id)
         if not account or not account.enabled:

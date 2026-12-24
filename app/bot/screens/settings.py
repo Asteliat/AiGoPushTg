@@ -16,6 +16,9 @@ from app.bot.core import private
 from app.bot.core import prompt_message
 from app.bot.core import router
 from app.bot.navigation import cancel_return_for
+from app.services.captcha_client import CaptchaSolverClient
+from app.services.captcha_settings import read_captcha_mode
+from app.services.captcha_settings import write_captcha_mode
 from app.services.challenge_monitor import ChallengeMode
 from app.services.challenge_settings import read_challenge_mode
 from app.services.challenge_settings import write_challenge_mode
@@ -37,16 +40,82 @@ async def settings_cb(c: CallbackQuery):
         "🎚 Вероятности и паузы — как часто аккаунты отвечают.\n"
         "⏳ FloodWait — что делать, если Telegram задерживает вступление.\n"
         "🛡 Проверки — как проходить подтверждения в группах.\n"
+        "🧩 Капчи — ответы на задачи, где нужно ввести число, слово или код с картинки.\n"
         "🧾 Логи — куда присылать события.\n\n"
         "Секреты (токен бота, API ID/hash, ключ шифрования) задаются в .env на сервере.",
         kb(
             [
                 [("🎚 Вероятности и паузы", "runtime:menu"), ("⏳ FloodWait", "joinpolicy:menu")],
-                [("🛡 Проверки Telegram", "challenge:settings"), ("🧾 Логи", "logs:menu")],
+                [("🛡 Проверки Telegram", "challenge:settings"), ("🧩 Капчи", "captcha:settings")],
+                [("🧾 Логи", "logs:menu")],
                 [("⬅️ Главное меню", "nav:home")],
             ]
         ),
     )
+
+
+async def _solver_status() -> str:
+    """One line about the captcha solver, so a broken setup is visible in the bot."""
+    if not cfg.captcha_solver_url.strip():
+        return "Сервис распознавания: не настроен (CAPTCHA_SOLVER_URL пуст)."
+    client = CaptchaSolverClient(
+        url=cfg.captcha_solver_url, timeout=cfg.captcha_solver_timeout
+    )
+    health = await client.health()
+    if health is None:
+        return f"Сервис распознавания: {cfg.captcha_solver_url} недоступен."
+    ocr = "модель картинок загружена" if health.get("ocr") else "без модели картинок"
+    return f"Сервис распознавания: работает, {ocr}."
+
+
+@router.callback_query(F.data == "captcha:settings")
+async def captcha_settings(c: CallbackQuery):
+    if not await check_cb(c):
+        return
+    mode = await read_captcha_mode()
+    current = {
+        ChallengeMode.AUTO: "Авто — отвечать сам",
+        ChallengeMode.NOTIFY: "Только уведомлять",
+        ChallengeMode.OFF: "Не реагировать",
+    }[mode]
+
+    def mark(value: ChallengeMode) -> str:
+        return " ✅" if mode is value else ""
+
+    solver_line = await _solver_status()
+    await edit(
+        c,
+        "🧩 Капчи\n\n"
+        "Кнопки и переходы в бота настраиваются в «Проверках Telegram». Здесь — капчи, "
+        "где нужно ввести ответ: арифметика, слово из текста, код с картинки, "
+        "«нажмите на N-ю кнопку».\n"
+        "Ответы даёт локальный сервис распознавания. Если он не настроен или не уверен, "
+        "капча уходит оператору.\n"
+        "Капчи с личными данными не решаются никогда.\n\n"
+        f"Сейчас: {current}\n{solver_line}",
+        kb(
+            [
+                [("Авто" + mark(ChallengeMode.AUTO), "captcha:set:auto")],
+                [("Только уведомлять" + mark(ChallengeMode.NOTIFY), "captcha:set:notify")],
+                [("Не реагировать" + mark(ChallengeMode.OFF), "captcha:set:off")],
+                [("⬅️ Настройки", "nav:settings")],
+            ]
+        ),
+    )
+
+
+@router.callback_query(F.data.startswith("captcha:set:"))
+async def captcha_settings_save(c: CallbackQuery):
+    if not await check_cb(c):
+        return
+    value = c.data.rsplit(":", 1)[-1]
+    modes = {mode.value: mode for mode in ChallengeMode}
+    if value not in modes:
+        await c.answer("Неизвестное значение.", show_alert=True)
+        return
+    await write_captcha_mode(modes[value])
+    await c.answer("Настройка сохранена.")
+    await captcha_settings(c)
 
 
 @router.callback_query(F.data == "challenge:settings")

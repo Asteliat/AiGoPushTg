@@ -20,12 +20,24 @@ from app.workers.manager import manager_loop
 from app.workers.reply_pipeline import on_message
 from app.workers.state import WorkerState
 
+_HEARTBEAT_INTERVAL_SECONDS = 20
+_HEARTBEAT_TTL_SECONDS = 60
+
 
 async def heartbeat(redis: Redis) -> None:
-    """Tell the bot that this worker is alive."""
+    """Tell the bot that this worker is alive.
+
+    A Redis hiccup must not take every Telegram session down with the process, so a
+    failed beat is logged and the loop keeps going.
+    """
     while True:
-        await redis.set(redis_keys.WORKER_HEARTBEAT, "ok", ex=60)
-        await asyncio.sleep(20)
+        try:
+            await redis.set(redis_keys.WORKER_HEARTBEAT, "ok", ex=_HEARTBEAT_TTL_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.exception("Worker heartbeat failed")
+        await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
 
 
 async def notification_dispatcher(worker: WorkerState) -> None:
@@ -61,6 +73,7 @@ async def shutdown(worker: WorkerState, tasks: list[asyncio.Task]) -> None:
 
 async def main() -> None:
     cfg = get_settings()
+    cfg.validate_production()
     logging.basicConfig(level=cfg.log_level.upper())
     # Channel diagnostics stay visible even when the root level is WARNING.
     logging.getLogger("app.workers.channel_monitor").setLevel(logging.INFO)

@@ -1,5 +1,6 @@
 import asyncio
 from openai import AsyncOpenAI
+from app.services.secrets import read_api_key
 from app.storage.models import AIAgent
 
 class AIUnavailableError(RuntimeError):
@@ -39,11 +40,11 @@ TRIGGER_CONTEXT_POLICY = (
 
 
 async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructions: str, examples: list[tuple[str, str]], proactive: bool = False, conversation_context: str = "", trigger_mode: bool = False) -> str:
-    if not agent.enabled or not agent.api_key.strip():
+    if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
     if not agent.base_url.strip() or not agent.model.strip():
         raise AIUnavailableError("Заполните адрес API и модель в настройках ИИ-агента.")
-    client = AsyncOpenAI(api_key=agent.api_key, base_url=agent.base_url, timeout=agent.timeout_seconds)
+    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds)
     sample = "\n\n".join(f"Сообщение: {a}\nПредпочтительный ответ: {b}" for a, b in [(a[:700], b[:700]) for a, b in examples[:8]]) or "Примеров нет."
     try:
         response = await chat_completion_with_retry(client,
@@ -63,13 +64,13 @@ async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructio
 
 async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str:
     """Create a compact, non-verbatim context summary from temporary chat samples."""
-    if not agent.enabled or not agent.api_key.strip():
+    if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
     if not agent.base_url.strip() or not agent.model.strip():
         raise AIUnavailableError("Заполните адрес API и модель в настройках ИИ-агента.")
     if not messages:
         raise AIUnavailableError("Недостаточно сообщений для обучения.")
-    client = AsyncOpenAI(api_key=agent.api_key, base_url=agent.base_url, timeout=agent.timeout_seconds)
+    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds)
 
     def render(batch: list[dict]) -> str:
         lines = []

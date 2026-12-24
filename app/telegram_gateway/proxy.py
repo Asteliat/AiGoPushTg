@@ -1,13 +1,12 @@
 """Per-account Telegram proxy configuration with encrypted database storage."""
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from app.services.secrets import fernet_for
 from app.settings import get_settings
 
 
@@ -21,8 +20,7 @@ def _fernet() -> Fernet:
         raise ProxyConfigurationError(
             "Укажите PROXY_ENCRYPTION_KEY в .env, чтобы безопасно хранить настройки прокси."
         )
-    key = base64.urlsafe_b64encode(hashlib.sha256(secret.encode("utf-8")).digest())
-    return Fernet(key)
+    return fernet_for(secret)
 
 
 def encrypt_proxy(config: dict[str, Any] | None) -> str | None:

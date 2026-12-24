@@ -1,0 +1,30 @@
+[package]
+name = "captcha-solver"
+version = "0.1.0"
+edition = "2024"
+description = "Local captcha solver for AiGoPushTg: arithmetic, instruction and image captchas without external services"
+publish = false
+
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "signal"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[features]
+default = ["ort-download"]
+# Link the ONNX Runtime binaries that ort downloads at build time (containers, MSVC).
+ort-download = ["ort/download-binaries"]
+# Load ONNX Runtime at runtime from ORT_DYLIB_PATH (MinGW toolchains, air-gapped builds).
+ort-dynamic = ["ort/load-dynamic"]
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }

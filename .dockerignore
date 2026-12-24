@@ -7,3 +7,6 @@ data
 sessions
 *.session
 backups
+# Rust build artefacts and the downloaded OCR model never belong in a build context
+captcha-solver/target
+captcha-solver/models
