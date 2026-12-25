@@ -21,7 +21,9 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 [features]
 default = ["ort-download"]
 # Link the ONNX Runtime binaries that ort downloads at build time (containers, MSVC).
-ort-download = ["ort/download-binaries"]
+# tls-native and copy-dylibs are part of ort's own defaults: without a TLS feature the
+# ort-sys build script cannot compile, and without copy-dylibs the tests cannot load the library.
+ort-download = ["ort/download-binaries", "ort/tls-native", "ort/copy-dylibs"]
 # Load ONNX Runtime at runtime from ORT_DYLIB_PATH (MinGW toolchains, air-gapped builds).
 ort-dynamic = ["ort/load-dynamic"]
 

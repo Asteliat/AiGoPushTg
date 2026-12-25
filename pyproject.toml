@@ -19,3 +19,7 @@ timeout = 120
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# Only the application is a distribution package; migrations/ and the Rust service
+# live next to it and would otherwise break setuptools' flat-layout discovery.
+[tool.setuptools.packages.find]
+include = ["app*"]
