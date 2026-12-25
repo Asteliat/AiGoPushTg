@@ -5,18 +5,30 @@ from app.settings import Settings
 def test_admin_id_set_parses_csv() -> None:
     assert Settings(admin_ids="123, 456,no,,789").admin_id_set == {123, 456, 789}
 
-def test_ai_disabled_by_default() -> None:
-    assert Settings().ai_enabled is False
+def test_ai_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AI_ENABLED", raising=False)
+    assert Settings(_env_file=None).ai_enabled is False
 
-def test_captcha_solver_is_off_by_default() -> None:
-    assert Settings().captcha_solver_url == ""
+def test_captcha_solver_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CAPTCHA_SOLVER_URL", raising=False)
+    assert Settings(_env_file=None).captcha_solver_url == ""
 
 def test_production_validation_is_skipped_outside_production() -> None:
     Settings(app_env="development").validate_production()
 
 def test_production_validation_lists_missing_settings() -> None:
+    # Explicit values, so the ambient environment and .env cannot hide a problem.
+    cfg = Settings(
+        app_env="production",
+        bot_token="",
+        admin_ids="",
+        telegram_api_id=0,
+        telegram_api_hash="",
+        api_secret_key="",
+        database_url="postgresql+asyncpg://aigopushtg:change-me-before-deploy@localhost:5432/aigopushtg",
+    )
     with pytest.raises(RuntimeError) as error:
-        Settings(app_env="production").validate_production()
+        cfg.validate_production()
     message = str(error.value)
     assert "BOT_TOKEN" in message
     assert "ADMIN_IDS" in message
