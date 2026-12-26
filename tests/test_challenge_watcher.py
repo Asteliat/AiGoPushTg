@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
+from telethon.tl.types import MessageEntityMentionName, MessageEntityTextUrl
 
 from app.services.challenge_monitor import ChallengeMode
 from app.workers import challenge_watcher as watcher_module
@@ -355,3 +356,138 @@ async def test_foreign_bot_prompt_never_opens_the_bot(watcher, logs) -> None:
     assert client.sent == []
     assert message.clicks == []
     assert logs == []
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        "Я человек", "✅ Я   человек!", "Да, я человек", "Я — человек", "Подтвердить",
+        "✔️ ПОДТВЕРЖДАЮ", "Подтверждаю, что я человек", "I'm human", "Confirm", "Verify me",
+    ],
+)
+async def test_caption_only_review_is_directed_and_deduplicated(watcher, logs, caption):
+    message = FakeMessage("@RiTa, добро пожаловать!", [["Правила", caption]])
+    event = FakeEvent(message)
+    event.chat_id = -1001234567890
+
+    await watcher.handle(event, IDENTITY)
+    await watcher.handle(event, IDENTITY)
+
+    assert message.clicks == [] and event.client.sent == []
+    assert len(logs) == 1
+    category, text = logs[0]
+    assert category == "main"
+    assert "проверьте вручную" in text and " ".join(caption.split()) in text
+    assert "Rita · #7" in text and "Тестовая группа" in text
+    assert "https://t.me/c/1234567890/11" in text
+    assert "добро пожаловать" not in text
+
+
+@pytest.mark.parametrize("signal", ["reply", "mention", "entity", "linked_id"])
+async def test_review_without_explanation_uses_telegram_recipient(watcher, logs, signal):
+    body = "Rita" if signal in {"entity", "linked_id"} else ""
+    message = FakeMessage(body, [["Подтвердить"]], mentioned=signal == "mention")
+    if signal == "entity":
+        message.entities = [MessageEntityMentionName(0, 4, user_id=IDENTITY.user_id)]
+    if signal == "linked_id":
+        message.entities = [MessageEntityTextUrl(0, 4, url="tg://user?id=4242")]
+    replied = SimpleNamespace(sender_id=IDENTITY.user_id) if signal == "reply" else None
+    await watcher.handle(FakeEvent(message, replied=replied), IDENTITY)
+    assert len(logs) == 1 and "Сообщение №11" in logs[0][1]
+    assert not message.clicks
+
+
+@pytest.mark.parametrize(
+    "body,mentioned,reply_id,entity_id",
+    [
+        ("", False, None, None),
+        ("Rita Petrova, добро пожаловать", False, None, None),
+        ("@rita_other", False, None, None),
+        ("@rita и @ivan", True, None, None),
+        ("@rita", True, 999, None),
+        ("@rita", True, None, 999),
+        ("@ivan", True, 4242, None),
+        ("mail@rita.com", False, None, None),
+        ("https://example.org/@rita", False, None, None),
+        ("", False, 999, None),
+    ],
+)
+async def test_no_review_for_foreign_or_uncertain_recipient(
+    watcher, logs, body, mentioned, reply_id, entity_id
+):
+    message = FakeMessage(body, [["Я человек"]], mentioned=mentioned)
+    if entity_id:
+        message.entities = [MessageEntityMentionName(0, 4, user_id=entity_id)]
+    replied = SimpleNamespace(sender_id=reply_id) if reply_id else None
+    await watcher.handle(FakeEvent(message, replied=replied), IDENTITY)
+    assert not logs and not message.clicks and not watcher._redis.store
+
+
+@pytest.mark.parametrize(
+    "button",
+    ["Да", "OK", "✅", "Подтвердить оплату", "Не подтверждать", ("Я человек", BOT_URL)],
+)
+async def test_unrelated_actions_and_link_buttons_do_not_create_reviews(watcher, logs, button):
+    message = FakeMessage("@rita", [[button]])
+    event = FakeEvent(message)
+    await watcher.handle(event, IDENTITY)
+    assert not logs and not message.clicks and not event.client.sent
+
+
+@pytest.mark.parametrize("mode", [ChallengeMode.NOTIFY, ChallengeMode.OFF])
+async def test_review_respects_notifications_and_off(watcher, logs, monkeypatch, mode):
+    async def read_mode():
+        return mode
+
+    monkeypatch.setattr(watcher_module, "read_challenge_mode", read_mode)
+    message = FakeMessage("@rita", [["Я человек", "Подтвердить"]])
+    await watcher.handle(FakeEvent(message), IDENTITY)
+    assert len(logs) == (1 if mode is ChallengeMode.NOTIFY else 0)
+    assert not message.clicks
+
+
+async def test_confirmation_beside_other_verification_is_review_only(watcher, logs):
+    message = FakeMessage("@rita", [["Я не бот", "Подтвердить"], [("Открыть", BOT_URL)]])
+    event = FakeEvent(message)
+
+    await watcher.handle(event, IDENTITY)
+
+    assert len(logs) == 1 and "проверьте вручную" in logs[0][1]
+    assert BOT_URL not in logs[0][1]
+    assert not message.clicks and not event.client.sent and not event.client.entities_requested
+
+
+@pytest.mark.parametrize("source", ["forward", "unresolved_reply", "topic", "private", "human"])
+async def test_confirmation_requires_direct_group_bot_message(watcher, logs, source):
+    message = FakeMessage("@rita" if source != "topic" else "", [["Подтвердить"]])
+    event = FakeEvent(message)
+    if source == "forward":
+        message.fwd_from = object()
+    elif source == "unresolved_reply":
+        message.reply_to = object()
+    elif source == "topic":
+        message.reply_to = SimpleNamespace(forum_topic=True, reply_to_msg_id=10)
+        event._replied = SimpleNamespace(sender_id=IDENTITY.user_id)
+    elif source == "private":
+        event.is_group = False
+    else:
+        event._sender = SimpleNamespace(bot=False, id=5)
+
+    await watcher.handle(event, IDENTITY)
+
+    assert not logs and not message.clicks and not watcher._redis.store
+
+
+async def test_only_addressed_account_gets_review_when_names_match(watcher, logs):
+    other = AccountIdentity(
+        account_id=8, name="Rita", user_id=9090, username=None, names=("Rita",)
+    )
+    message = FakeMessage("Rita", [["Я человек"]])
+    message.entities = [MessageEntityMentionName(0, 4, user_id=other.user_id)]
+    event = FakeEvent(message)
+
+    await watcher.handle(event, IDENTITY)
+    await watcher.handle(event, other)
+
+    assert len(logs) == 1 and "Rita · #8" in logs[0][1]
+    assert not message.clicks and not event.client.sent

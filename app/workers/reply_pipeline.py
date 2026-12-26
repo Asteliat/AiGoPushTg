@@ -25,6 +25,7 @@ from app.services.ai_responses import (
     resolve_runtime_override,
 )
 from app.services.challenge_monitor import extract_button_labels, is_challenge_prompt
+from app.services.confirmation_review import review_captions
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, AppSetting, ChannelBinding
 from app.workers import redis_keys
@@ -63,8 +64,9 @@ async def on_message(
     sender_id = int(event.sender_id or 0)
     try:
         sender = await event.get_sender()
-        if bool(getattr(sender, "bot", False)) and is_challenge_prompt(
-            incoming, extract_button_labels(event.message)
+        if bool(getattr(sender, "bot", False)) and (
+            is_challenge_prompt(incoming, extract_button_labels(event.message))
+            or (event.is_group and review_captions(event.message))
         ):
             logging.info(
                 "Challenge prompt excluded from AI reply pipeline: account=%s chat=%s message=%s",

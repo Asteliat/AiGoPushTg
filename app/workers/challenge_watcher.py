@@ -10,6 +10,8 @@ Three variants are handled: a button inside the group, the "open this bot and pr
 Start" flow, and captchas that need an answer — a typed reply, an ordinal button or an
 image. Answers come from the local captcha-solver service; when it is not configured
 or not confident, the prompt is reported to the operator instead of being guessed.
+A generic confirmation without instructions can only trigger a manual review notice
+and requires a more specific recipient than a display name.
 """
 
 from __future__ import annotations
@@ -47,6 +49,11 @@ from app.services.challenge_targets import (
     BotVerificationTarget,
     extract_bot_target,
     looks_like_verified_reply,
+)
+from app.services.confirmation_review import (
+    addressed_for_review,
+    review_captions,
+    review_notice,
 )
 from app.settings import get_settings
 from app.storage.models import Account
@@ -127,6 +134,12 @@ class ChallengeWatcher:
             return
 
         body = message.message or ""
+        # Keep ambiguous confirmations out of automatic processing, even
+        # when another button on the same message looks like a verification.
+        if (captions := review_captions(message)) and not is_challenge_prompt(body):
+            await self._notify_for_review(event, identity, captions)
+            return
+
         labels = extract_button_labels(message)
         if not is_challenge_prompt(body, labels):
             return
@@ -617,6 +630,32 @@ class ChallengeWatcher:
             if loop.time() >= deadline:
                 return None
             await asyncio.sleep(2)
+
+    async def _notify_for_review(
+        self, event, identity: AccountIdentity, captions: list[str]
+    ) -> None:
+        if await read_challenge_mode() is ChallengeMode.OFF:
+            return
+        if not await addressed_for_review(
+            event, user_id=identity.user_id, username=identity.username
+        ):
+            return
+
+        chat_id, message_id = int(event.chat_id), int(event.message.id)
+        chat = await event.get_chat()
+        key = redis_keys.challenge_seen(identity.account_id, chat_id, message_id)
+        if not await self._redis.set(key, "1", nx=True, ex=_MESSAGE_DEDUPE_TTL):
+            return
+        await self._send_log(
+            review_notice(
+                account=f"{identity.name} · #{identity.account_id}",
+                group=getattr(chat, "title", "") or "",
+                chat_id=chat_id,
+                message_id=message_id,
+                captions=captions,
+            ),
+            category="main",
+        )
 
     async def _is_our_challenge(self, event, message, identity: AccountIdentity, body: str) -> bool:
         """Cheap checks first; the reply lookup costs one API round-trip."""

@@ -233,3 +233,17 @@ async def test_proactive_reply_with_zero_probability_is_skipped(logs) -> None:
 
     assert env.generated == []
     assert env.event.replies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ai_enabled", [True, False])
+async def test_button_confirmation_is_not_conversation(autoresponder_calls, ai_enabled):
+    env = Env(text="Добро пожаловать, @account1", ai_enabled=ai_enabled)
+    env.event._sender = SimpleNamespace(id=900, bot=True)
+    env.event.message.buttons = [[SimpleNamespace(text="✅ Подтвердить")]]
+
+    await env.run()
+
+    assert env.generated == []
+    assert env.event.replies == []
+    assert autoresponder_calls == []
