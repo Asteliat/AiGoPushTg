@@ -12,6 +12,7 @@ from app.bot.core import finish_prompt
 from app.bot.core import kb
 from app.bot.core import private
 from app.bot.core import prompt_message
+from app.bot.core import reply_screen
 from app.bot.core import router
 from app.bot.navigation import cancel_return_for
 from app.storage.db import SessionFactory
@@ -30,32 +31,28 @@ async def personas(m):
     await persona_screen(m)
 
 
-async def persona_screen(m):
+async def _personas():
     async with SessionFactory() as db:
-        ps = list((await db.scalars(select(Persona).order_by(Persona.id))).all())
-    await m.answer(
-        "🎭 Персоны\nВыберите персону." if ps else "Персон пока нет. Добавьте первую.",
-        reply_markup=kb(
-            [[(p.name, f"persona:view:{p.id}")] for p in ps]
-            + [[("➕ Добавить персону", "persona:add")], [("⬅️ Главное меню", "nav:home")]]
-        ),
+        personas = list((await db.scalars(select(Persona).order_by(Persona.id))).all())
+    text = (
+        "🎭 Персоны\n\nПерсона задаёт стиль ответов. Назначить её можно в «Аккаунты → ИИ и агент»."
     )
+    if not personas:
+        text += "\n\nДобавьте первую персону."
+    rows = [[(p.name[:40], f"persona:view:{p.id}")] for p in personas]
+    rows.append([("➕ Добавить персону", "persona:add")])
+    return text, kb(rows)
+
+
+async def persona_screen(m):
+    await reply_screen(m, "persona:menu", *await _personas())
 
 
 @router.callback_query(F.data == "persona:menu")
 async def persona_menu(c):
     if not await check_cb(c):
         return
-    async with SessionFactory() as db:
-        ps = list((await db.scalars(select(Persona).order_by(Persona.id))).all())
-    await edit(
-        c,
-        "🎭 Персоны",
-        kb(
-            [[(p.name, f"persona:view:{p.id}")] for p in ps]
-            + [[("➕ Добавить персону", "persona:add")], [("⬅️ Главное меню", "nav:home")]]
-        ),
-    )
+    await edit(c, *await _personas(), screen="persona:menu")
 
 
 @router.callback_query(F.data == "persona:add")
@@ -121,7 +118,7 @@ async def persona_style(m, state):
         m,
         state,
         label,
-        kb([[("🎭 К персонам", "persona:menu")], [("🏠 Главное меню", "nav:home")]]),
+        kb([[("🎭 Открыть персону", f"persona:view:{p.id}")]]),
     )
 
 
@@ -142,9 +139,8 @@ async def persona_view(c, persona_id: int | None = None):
         kb(
             [
                 [("✏️ Изменить стиль", f"persona:edit:{pid}")],
-                [("🧩 Добавить пример", f"example:add:{pid}")],
+                [("💡 Добавить пример", f"example:add:{pid}")],
                 [("🗑 Удалить персону", f"persona:delete:{pid}")],
-                [("⬅️ К персонам", "persona:menu"), ("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -176,6 +172,25 @@ async def persona_edit_start(c, state: FSMContext):
 
 
 @router.callback_query(F.data.startswith("persona:delete:"))
+async def persona_delete_confirm(c):
+    if not await check_cb(c):
+        return
+    pid = int(c.data.split(":")[2])
+    async with SessionFactory() as db:
+        persona = await db.get(Persona, pid)
+    if not persona:
+        await c.answer("Персона не найдена", show_alert=True)
+        return
+    await edit(
+        c,
+        f"🗑 Удалить персону «{persona.name}»?\n\n"
+        "Она будет снята со всех аккаунтов. Её примеры попадут в общую библиотеку.",
+        kb([[("Да, удалить персону", f"persona:deleteconfirm:{pid}")]]),
+        cancel_to=f"persona:view:{pid}",
+    )
+
+
+@router.callback_query(F.data.startswith("persona:deleteconfirm:"))
 async def persona_delete(c):
     if not await check_cb(c):
         return

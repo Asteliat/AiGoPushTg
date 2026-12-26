@@ -5,7 +5,6 @@ from __future__ import annotations
 from app.bot.core import Flow
 from app.bot.core import check_msg
 from app.bot.core import delete_msg
-from app.bot.core import finish_prompt
 from app.bot.core import finish_prompt_keep_state
 from app.bot.core import kb
 from app.bot.core import private
@@ -20,6 +19,10 @@ import logging
 import os
 import secrets
 import tempfile
+
+# Result screens carry no buttons of their own: the universal navigation row appended by
+# the framework already offers «Назад» (to the screen the input was opened from) and «Меню».
+RESULT_KEYBOARD = kb([])
 
 
 @router.message(Flow.management_input)
@@ -84,6 +87,7 @@ async def management_input_received(m: Message, state: FSMContext):
                 if enabled
                 else f"Автоответчик выключен для {len(account_ids)} аккаунтов."
             )
+            title = "🤖 Автоответчик"
         elif action.startswith("profilefield_"):
             field = action.removeprefix("profilefield_")
             if field not in {"first_name", "last_name", "about", "username"}:
@@ -99,25 +103,20 @@ async def management_input_received(m: Message, state: FSMContext):
                 except Exception as exc:
                     results.append(f"❌ #{account_id}: {type(exc).__name__}: {str(exc)[:140]}")
             message = "\n".join(results)
+            title = "🪪 Профиль аккаунтов"
         else:
             raise ValueError("Неизвестное действие настройки аккаунта.")
 
-        keyboard = kb(
-            [
-                [("↩️ К настройкам аккаунтов", "tool:account-settings:menu")],
-                [("🏠 Главное меню", "nav:home")],
-            ]
-        )
-        if action.startswith("profilefield_"):
-            await finish_prompt_keep_state(m, state, message, keyboard)
-        else:
-            await finish_prompt(m, state, message, keyboard)
+        text = f"{title}\n\n{message}"
+        await finish_prompt_keep_state(m, state, text, RESULT_KEYBOARD)
     except telegram_management.FloodWaitError as exc:
-        await finish_prompt(
+        await finish_prompt_keep_state(
             m,
             state,
-            f"⏳ Telegram установил FloodWait: {int(exc.seconds)} сек. Операция не повторялась автоматически.",
-            kb([[("↩️ К настройкам аккаунтов", "tool:account-settings:menu")]]),
+            f"⏳ Ограничение Telegram\n\n"
+            f"Telegram установил FloodWait: {int(exc.seconds)} сек. "
+            "Операция не повторялась автоматически.",
+            RESULT_KEYBOARD,
         )
     except Exception as exc:
         await prompt_message(
@@ -149,7 +148,7 @@ async def management_photo_received(m: Message, state: FSMContext):
         extension = ".jpg"
     path = os.path.join(
         tempfile.gettempdir(),
-        f"atciv-profile-{aid}-{secrets.token_hex(8)}{extension}",
+        f"aigopushtg-profile-{aid}-{secrets.token_hex(8)}{extension}",
     )
     try:
         await m.bot.download(photo, destination=path)
@@ -160,29 +159,14 @@ async def management_photo_received(m: Message, state: FSMContext):
                 results.append(f"✅ #{account_id}: фото обновлено")
             except Exception as exc:
                 results.append(f"❌ #{account_id}: {type(exc).__name__}: {str(exc)[:120]}")
-        photo_keyboard = kb(
-            [
-                [
-                    (
-                        "↩️ К модулю",
-                        data.get("module_return_callback") or "tool:account-settings:menu",
-                    )
-                ],
-                [("🏠 Главное меню", "nav:home")],
-            ]
-        )
-        if data.get("module_return_callback") == "tool:account-settings:menu":
-            await finish_prompt_keep_state(m, state, "\n".join(results), photo_keyboard)
-        else:
-            await finish_prompt(m, state, "\n".join(results), photo_keyboard)
+        text = "📷 Фото профиля\n\n" + "\n".join(results)
+        await finish_prompt_keep_state(m, state, text, RESULT_KEYBOARD)
     except telegram_management.FloodWaitError as exc:
-        back_callback = data.get("module_return_callback") or "tool:account-settings:menu"
-        flood_text = f"Telegram установил FloodWait: {int(exc.seconds)} сек. Фото не загружено."
-        flood_keyboard = kb([[("↩️ Назад", back_callback)]])
-        if back_callback == "tool:account-settings:menu":
-            await finish_prompt_keep_state(m, state, flood_text, flood_keyboard)
-        else:
-            await finish_prompt(m, state, flood_text, flood_keyboard)
+        flood_text = (
+            f"⏳ Ограничение Telegram\n\n"
+            f"Telegram установил FloodWait: {int(exc.seconds)} сек. Фото не загружено."
+        )
+        await finish_prompt_keep_state(m, state, flood_text, RESULT_KEYBOARD)
     except Exception as exc:
         await prompt_message(
             m, state, f"Не удалось обновить фото: {type(exc).__name__}: {str(exc)[:350]}"
@@ -216,7 +200,7 @@ async def management_story_received(m: Message, state: FSMContext):
     if extension not in {".jpg", ".jpeg", ".png", ".webp"}:
         extension = ".jpg"
     path = os.path.join(
-        tempfile.gettempdir(), f"atciv-story-{aid}-{secrets.token_hex(8)}{extension}"
+        tempfile.gettempdir(), f"aigopushtg-story-{aid}-{secrets.token_hex(8)}{extension}"
     )
     try:
         await m.bot.download(media, destination=path)
@@ -232,13 +216,8 @@ async def management_story_received(m: Message, state: FSMContext):
         await finish_prompt_keep_state(
             m,
             state,
-            "\n".join(results),
-            kb(
-                [
-                    [("↩️ К настройке аккаунтов", "tool:account-settings:menu")],
-                    [("🏠 Главное меню", "nav:home")],
-                ]
-            ),
+            "⭕ История\n\n" + "\n".join(results),
+            RESULT_KEYBOARD,
         )
     except Exception as exc:
         await prompt_message(

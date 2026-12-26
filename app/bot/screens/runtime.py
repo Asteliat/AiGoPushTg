@@ -71,21 +71,6 @@ async def read_global_runtime(db):
     return values
 
 
-async def runtime_settings_text():
-    async with SessionFactory() as db:
-        values = await read_global_runtime(db)
-    lines = ["🎚 Вероятности и паузы · глобально", ""]
-    for key, (label, unit, _, _) in RUNTIME_KEYS.items():
-        shown = format_duration(values[key]) if key.endswith("_seconds") else f"{values[key]}{unit}"
-        lines.append(f"{label}: {shown}")
-    lines += [
-        "",
-        "Агент может задать своё значение — оно важнее глобального.",
-        "Изменение спросит: перезаписать у всех агентов или только унаследованное.",
-    ]
-    return "\n".join(lines)
-
-
 @router.callback_query(F.data == "runtime:menu")
 async def runtime_settings_menu(c: CallbackQuery):
     if not await check_cb(c):
@@ -95,9 +80,14 @@ async def runtime_settings_menu(c: CallbackQuery):
     buttons = []
     for key, (label, unit, _, _) in RUNTIME_KEYS.items():
         shown = format_duration(values[key]) if key.endswith("_seconds") else f"{values[key]}{unit}"
-        buttons.append([(f"✏️ {label}: {shown}", f"runtime:input:{key}")])
-    buttons.append([("⬅️ Настройки", "nav:settings")])
-    await edit(c, await runtime_settings_text(), kb(buttons))
+        buttons.append([(f"{label}: {shown}", f"runtime:input:{key}")])
+    await edit(
+        c,
+        "🎚 Вероятности и паузы\n\n"
+        "Общие значения для агентов без своих настроек. Выберите параметр, "
+        "чтобы изменить его. Чтобы заменить и настройки всех агентов, потребуется подтверждение.",
+        kb(buttons),
+    )
 
 
 @router.callback_query(F.data == "runtime:noop")
@@ -185,15 +175,8 @@ async def runtime_value_save(m: Message, state: FSMContext):
         await finish_prompt(
             m,
             state,
-            f"✅ {label}: {shown} · своя настройка аккаунта",
-            kb(
-                [
-                    [
-                        ("⬅️ К вероятностям аккаунта", f"acc:runtime:menu:{aid}"),
-                        ("👤 К аккаунту", f"acc:view:{aid}"),
-                    ]
-                ]
-            ),
+            f"✅ Пауза сохранена\n\n{label}: {shown} — своя настройка аккаунта.",
+            kb([[("👤 К аккаунту", f"acc:view:{aid}")]]),
         )
         return
     if runtime_scope in {"agent", "agent_channel"}:
@@ -208,13 +191,8 @@ async def runtime_value_save(m: Message, state: FSMContext):
         await finish_prompt(
             m,
             state,
-            f"✅ {label}: {shown}",
-            kb(
-                [
-                    [("⬅️ К настройкам агента", f"agent:runtime:menu:{aid}")],
-                    [("🏠 Главное меню", "nav:home")],
-                ]
-            ),
+            f"✅ Значение сохранено\n\n{label}: {shown} — настройка агента.",
+            kb([]),
         )
         return
     async with SessionFactory() as db:
@@ -227,24 +205,47 @@ async def runtime_value_save(m: Message, state: FSMContext):
     await finish_prompt(
         m,
         state,
-        f"Глобальное значение «{label}» установлено: {shown}.\nКак применить его к ИИ-агентам?",
+        f"✅ Значение сохранено\n\n{label}: {shown} — глобальное значение.\n"
+        "Агенты без своих настроек уже используют это значение. Заменить его и у остальных?",
         kb(
             [
+                [("🌐 Заменить у всех агентов", f"runtime:apply:all:{key}:{value}")],
                 [
                     (
-                        "🌐 Применить ко всем агентам без исключения",
-                        f"runtime:apply:all:{key}:{value}",
-                    )
-                ],
-                [
-                    (
-                        "🧩 Только агентам без собственного значения",
+                        "Сохранить настройки агентов",
                         f"runtime:apply:inherit:{key}:{value}",
                     )
                 ],
-                [("⬅️ К настройкам", "runtime:menu")],
             ]
         ),
+    )
+
+
+def _shown_value(unit: str, value: int) -> str:
+    return format_duration(value) if unit == "сек." else f"{value}{unit}"
+
+
+async def _apply_runtime(c: CallbackQuery, key: str, value: int, *, overwrite_all: bool) -> None:
+    attr = key + "_override"
+    async with SessionFactory() as db:
+        setting = await db.get(AppSetting, key)
+        if not setting or setting.value != str(value):
+            await c.answer("Значение уже изменилось. Откройте настройку заново.", show_alert=True)
+            return
+        if overwrite_all:
+            for agent in (await db.scalars(select(AIAgent))).all():
+                setattr(agent, attr, value)
+        await db.commit()
+    label, unit, _, _ = RUNTIME_KEYS[key]
+    suffix = (
+        "У всех агентов теперь своё значение."
+        if overwrite_all
+        else "Агенты с индивидуальными настройками сохранили свои значения."
+    )
+    await edit(
+        c,
+        f"✅ Значение применено\n\n{label}: {_shown_value(unit, value)}\n{suffix}",
+        kb([[("🤖 К ИИ-агентам", "agent:menu")]]),
     )
 
 
@@ -265,34 +266,48 @@ async def runtime_settings_apply(c: CallbackQuery):
     if not RUNTIME_KEYS[key][2] <= value <= RUNTIME_KEYS[key][3]:
         await c.answer("Недопустимое значение.", show_alert=True)
         return
-    attr = key + "_override"
-    async with SessionFactory() as db:
-        setting = await db.get(AppSetting, key)
-        if setting:
-            setting.value = str(value)
-        else:
-            db.add(AppSetting(key=key, value=str(value)))
-        if scope == "all":
-            for agent in (await db.scalars(select(AIAgent))).all():
-                setattr(agent, attr, value)
-        await db.commit()
+    if scope == "all":
+        await _confirm_apply_all(c, key, value)
+        return
+    await _apply_runtime(c, key, value, overwrite_all=False)
+
+
+async def _confirm_apply_all(c: CallbackQuery, key: str, value: int) -> None:
     label, unit, _, _ = RUNTIME_KEYS[key]
-    suffix = (
-        "Значение записано во все агенты."
-        if scope == "all"
-        else "Индивидуальные значения агентов сохранены; обновлено глобальное значение для наследующих агентов."
-    )
-    shown = format_duration(value) if unit == "сек." else f"{value}{unit}"
+    async with SessionFactory() as db:
+        agents = len((await db.scalars(select(AIAgent))).all())
     await edit(
         c,
-        f"✅ {label}: {shown}\n{suffix}",
+        f"⚠️ Заменить у всех агентов?\n\n"
+        f"{label}: {_shown_value(unit, value)}\n"
+        f"Свои значения будут заменены у всех агентов ({agents}).",
         kb(
             [
-                [("⚙️ К настройкам ответов", "runtime:menu")],
-                [("🤖 К ИИ-агентам", "agent:menu"), ("🏠 Главное меню", "nav:home")],
+                [("✅ Да, заменить у всех", f"runtime:applyconfirm:{key}:{value}")],
             ]
         ),
+        cancel_to="runtime:menu",
     )
+
+
+@router.callback_query(F.data.startswith("runtime:applyconfirm:"))
+async def runtime_apply_confirm(c: CallbackQuery):
+    if not await check_cb(c):
+        return
+    parts = c.data.split(":")
+    if len(parts) != 4 or parts[2] not in RUNTIME_KEYS:
+        await c.answer("Неизвестное действие.", show_alert=True)
+        return
+    key = parts[2]
+    try:
+        value = int(parts[3])
+    except ValueError:
+        await c.answer("Некорректное значение.", show_alert=True)
+        return
+    if not RUNTIME_KEYS[key][2] <= value <= RUNTIME_KEYS[key][3]:
+        await c.answer("Недопустимое значение.", show_alert=True)
+        return
+    await _apply_runtime(c, key, value, overwrite_all=True)
 
 
 @router.callback_query(F.data == "agent:runtime:noop")
@@ -311,40 +326,28 @@ async def agent_runtime_menu(c: CallbackQuery, aid: int):
         return
     buttons = []
     lines = [
-        f"🎚 Индивидуальные настройки · {agent.name}",
+        "🎚 Ответы агента",
         "",
-        "«Наследует» означает, что используется глобальное значение.",
+        f"Агент: {agent.name}",
+        "Общие значения задаются в «Настройках», а для комментариев — в каналах аккаунта.",
+        "Нажмите на настройку, чтобы изменить её.",
     ]
-    for key, (label, unit, _minimum, _maximum) in RUNTIME_KEYS.items():
+    for key, (label, unit, _, _) in RUNTIME_KEYS.items():
         override = getattr(agent, key + "_override")
-        shown = (
-            (format_duration(override) if key.endswith("_seconds") else f"{override}{unit}")
-            if override is not None
-            else (
-                f"Наследует ({format_duration(global_values[key])})"
-                if key.endswith("_seconds")
-                else f"Наследует ({global_values[key]}{unit})"
-            )
-        )
-        lines.append(f"{label}: {shown}")
-        buttons.append([(f"✏️ {label}: {shown}", f"agent:rt:input:{aid}:{key}")])
+        shown = _shown_value(unit, global_values[key] if override is None else override)
+        source = "общее" if override is None else "своё"
+        lines.append(f"{label}: {shown} · {source}")
+        buttons.append([(f"{label} · {shown}", f"agent:rt:input:{aid}:{key}")])
         if override is not None:
-            buttons.append([("↩️ Наследовать глобальное значение", f"agent:rt:inherit:{aid}:{key}")])
-    for key, (label, unit, _minimum, _maximum, attr) in AGENT_CHANNEL_RUNTIME_KEYS.items():
+            buttons.append([("↩️ Вернуть общее значение", f"agent:rt:inherit:{aid}:{key}")])
+    for key, (label, unit, _, _, attr) in AGENT_CHANNEL_RUNTIME_KEYS.items():
         override = getattr(agent, attr)
-        shown = (
-            (format_duration(override) if unit == "сек." else f"{override}{unit}")
-            if override is not None
-            else "Наследует настройки аккаунта"
-        )
+        shown = _shown_value(unit, override) if override is not None else "от аккаунта"
         lines.append(f"{label}: {shown}")
-        buttons.append([(f"✏️ {label}: {shown}", f"agent:channelrt:input:{aid}:{key}")])
+        buttons.append([(f"{label} · {shown}", f"agent:channelrt:input:{aid}:{key}")])
         if override is not None:
-            buttons.append(
-                [("↩️ Наследовать настройки аккаунта", f"agent:channelrt:inherit:{aid}:{key}")]
-            )
-    buttons += [[("⬅️ К агенту", f"agent:view:{aid}"), ("🏠 Главное меню", "nav:home")]]
-    await edit(c, "\n".join(lines), kb(buttons))
+            buttons.append([("↩️ Как у аккаунта", f"agent:channelrt:inherit:{aid}:{key}")])
+    await edit(c, "\n".join(lines), kb(buttons), screen=f"agent:runtime:menu:{aid}")
 
 
 async def account_runtime_menu(c: CallbackQuery, aid: int):
@@ -359,9 +362,12 @@ async def account_runtime_menu(c: CallbackQuery, aid: int):
         return
     buttons = []
     lines = [
-        f"⏱ Пауза ответов · {account.display_name}",
+        "⏱ Пауза ответов",
         "",
-        "Вероятности ответов больше не настраиваются отдельно для аккаунта. Они задаются в назначенном ИИ-агенте или в глобальных настройках.",
+        f"Аккаунт: {account.display_name}",
+        "«Своя» — задана в аккаунте, «наследует» — берётся значение агента или глобальное.",
+        "Вероятности ответов задаются в назначенном ИИ-агенте или в глобальных настройках.",
+        "Нажмите на настройку, чтобы изменить её.",
     ]
     for key, (label, unit, _minimum, _maximum) in ACCOUNT_RUNTIME_KEYS.items():
         account_override = getattr(account, key + "_override")
@@ -377,20 +383,17 @@ async def account_runtime_menu(c: CallbackQuery, aid: int):
             format_duration(effective) if key.endswith("_seconds") else f"{effective}{unit}"
         )
         source = (
-            f"Своя пауза · {shown_value}"
+            f"своя · {shown_value}"
             if account_override is not None
-            else f"Из ИИ-агента · {shown_value}"
+            else f"наследует агента · {shown_value}"
             if agent_override is not None
-            else f"Глобальная · {shown_value}"
+            else f"наследует глобальное · {shown_value}"
         )
         lines.append(f"{label}: {source}")
-        buttons.append([(f"✏️ {label}: {source}", f"acc:rt:input:{aid}:{key}")])
+        buttons.append([(f"✏️ Изменить паузу · {shown_value}", f"acc:rt:input:{aid}:{key}")])
         if account_override is not None:
-            buttons.append(
-                [("↩️ Наследовать значение агента / глобальное", f"acc:rt:inherit:{aid}:{key}")]
-            )
-    buttons += [[("⬅️ К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")]]
-    await edit(c, "\n".join(lines), kb(buttons))
+            buttons.append([("♻️ Наследовать агента / глобальное", f"acc:rt:inherit:{aid}:{key}")])
+    await edit(c, "\n".join(lines), kb(buttons), screen=f"acc:runtime:menu:{aid}")
 
 
 @router.callback_query(F.data.startswith("acc:runtime:menu:"))

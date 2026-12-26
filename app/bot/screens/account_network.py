@@ -25,16 +25,20 @@ async def acc_proxy_settings(c, account_id: int | None = None):
         await c.answer("Аккаунт не найден", show_alert=True)
         return
     current = "прокси настроен" if account.proxy_config_encrypted else "прямое соединение"
+    rows = [
+        [
+            (
+                "🌐 Изменить прокси" if account.proxy_config_encrypted else "🌐 Добавить прокси",
+                f"acc:proxyset:{aid}",
+            )
+        ]
+    ]
+    if account.proxy_config_encrypted:
+        rows.append([("🚫 Убрать прокси", f"acc:proxyclear:{aid}")])
     await edit(
         c,
-        f"🌐 Настройки прокси аккаунта #{aid}\nТекущее подключение: {current}. Настройки сохраняются зашифрованными.",
-        kb(
-            [
-                [("🔄 Изменить прокси", f"acc:proxyset:{aid}")],
-                [("🚫 Убрать прокси", f"acc:proxyclear:{aid}")],
-                [("⬅️ К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")],
-            ]
-        ),
+        f"🌐 Прокси · {account.display_name}\n\nПодключение: {current}.\nДанные прокси хранятся в зашифрованном виде.",
+        kb(rows),
     )
 
 
@@ -59,7 +63,7 @@ async def acc_proxy_set(c, state: FSMContext):
         kb(
             [
                 [("SOCKS5", "proxy:type:socks5"), ("HTTP", "proxy:type:http")],
-                [("⬅️ Отмена", f"acc:proxysettings:{aid}")],
+                [("❌ Отмена", "nav:cancel")],
             ]
         ),
     )
@@ -72,13 +76,13 @@ async def acc_proxy_clear_confirm(c):
     aid = int(c.data.split(":")[2])
     await edit(
         c,
-        f"Убрать прокси у аккаунта #{aid}? После этого worker переподключит его напрямую, если аккаунт включён и не на паузе.",
+        f"Убрать прокси у аккаунта #{aid}? Активный аккаунт переподключится напрямую.",
         kb(
             [
                 [("🚫 Да, убрать прокси", f"acc:proxyclearconfirm:{aid}")],
-                [("⬅️ Отмена", f"acc:proxysettings:{aid}")],
             ]
         ),
+        cancel_to=f"acc:proxysettings:{aid}",
     )
 
 
@@ -100,12 +104,5 @@ async def acc_proxy_clear(c):
         )
         await db.commit()
     await edit(
-        c,
-        f"Прокси аккаунта #{aid} удалён. Worker переподключится согласно состоянию аккаунта.",
-        kb(
-            [
-                [("🌐 Настройки прокси", f"acc:proxysettings:{aid}")],
-                [("👤 К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")],
-            ]
-        ),
+        c, f"Прокси аккаунта #{aid} удалён. Активный аккаунт переподключится напрямую.", kb([])
     )

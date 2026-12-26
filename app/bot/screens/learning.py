@@ -49,13 +49,10 @@ async def acc_learning_prompt(c, account_id: int | None = None):
     buttons = [[("✏️ Редактировать контекст", f"acc:context:edit:{aid}")]]
     if training_active:
         buttons.append([("⏹ Остановить обучение", f"learn:stop:{aid}")])
-    elif training_stopping:
-        buttons.append([("⏳ Обучение завершается", f"acc:view:{aid}")])
-    else:
+    elif not training_stopping:
         buttons.append([("🧠 Запустить / повторить обучение", f"acc:learn:{aid}")])
     if prompt.strip() and not training_active and not training_stopping:
         buttons.append([("🗑 Очистить контекст", f"acc:context:clear:{aid}")])
-    buttons.append([("⬅️ К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")])
     await edit(c, f"🧠 Контекст обучения · аккаунт #{aid}\n\n{shown}", kb(buttons))
 
 
@@ -106,9 +103,7 @@ async def acc_context_edit_save(m: Message, state: FSMContext):
     async with SessionFactory() as db:
         account = await db.get(Account, data["context_account_id"])
         if not account:
-            await finish_prompt(
-                m, state, "Аккаунт не найден.", kb([[("🏠 Главное меню", "nav:home")]])
-            )
+            await finish_prompt(m, state, "Аккаунт не найден.", kb([]))
             return
         account.learning_prompt = value
         await db.commit()
@@ -120,7 +115,6 @@ async def acc_context_edit_save(m: Message, state: FSMContext):
         kb(
             [
                 [("📋 Открыть контекст", f"acc:learnprompt:{aid}")],
-                [("👤 К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -145,9 +139,9 @@ async def acc_context_clear_confirm(c):
         kb(
             [
                 [("🗑 Да, очистить", f"acc:context:clearconfirm:{aid}")],
-                [("⬅️ Отмена", f"acc:learnprompt:{aid}")],
             ]
         ),
+        cancel_to=f"acc:learnprompt:{aid}",
     )
 
 
@@ -172,7 +166,6 @@ async def acc_context_clear(c):
         kb(
             [
                 [("🧠 Открыть контекст", f"acc:learnprompt:{aid}")],
-                [("👤 К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -218,9 +211,7 @@ async def acc_persona_override_save(m: Message, state: FSMContext):
     async with SessionFactory() as db:
         account = await db.get(Account, data["persona_override_account_id"])
         if not account:
-            await finish_prompt(
-                m, state, "Аккаунт не найден.", kb([[("🏠 Главное меню", "nav:home")]])
-            )
+            await finish_prompt(m, state, "Аккаунт не найден.", kb([]))
             return
         account.persona_style_override = value
         await db.commit()
@@ -228,11 +219,10 @@ async def acc_persona_override_save(m: Message, state: FSMContext):
     await finish_prompt(
         m,
         state,
-        "Индивидуальные правила сохранены.",
+        f"Индивидуальные правила аккаунта #{aid} сохранены.",
         kb(
             [
                 [("👤 К аккаунту", f"acc:view:{aid}")],
-                [("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -313,7 +303,6 @@ async def acc_learning_menu(c, account_id: int | None = None):
         rows.append([("⏹ Остановить обучение", f"learn:stop:{aid}")])
     elif not requirements:
         rows.append([("▶️ Запустить автообучение", f"learn:confirm:{aid}")])
-    rows.append([("⬅️ К аккаунту", f"acc:view:{aid}")])
     await edit(c, "\n".join(lines), kb(rows))
 
 
@@ -323,14 +312,14 @@ async def acc_learning_confirm(c):
         return
     aid = int(c.data.split(":")[2])
     buttons = [
-        [("Изучить последние 500 сообщений", f"learn:start:{aid}:500")],
-        [("Изучить последние 1000 сообщений", f"learn:start:{aid}:1000")],
-        [("⬅️ Назад", f"acc:view:{aid}")],
+        [("Запустить · 500 сообщений", f"learn:start:{aid}:500")],
+        [("Запустить · 1000 сообщений", f"learn:start:{aid}:1000")],
     ]
     await edit(
         c,
-        f"Выберите объём выборки для аккаунта #{aid}. Будут собраны последние 500 или 1000 подходящих текстовых сообщений по всем доступным чатам. Временные данные удаляются после завершения.",
+        f"🧠 Запуск обучения · #{aid}\n\nВыберите число сообщений из активных чатов. Нажимая кнопку, вы подтверждаете право передать их ИИ-провайдеру. После обучения временные данные удаляются.",
         kb(buttons),
+        cancel_to=f"acc:learn:{aid}",
     )
 
 
@@ -424,7 +413,6 @@ async def acc_learning_start(c):
         kb(
             [
                 [("⏹ Закончить обучение", f"learn:stop:{aid}")],
-                [("⬅️ К аккаунту", f"acc:view:{aid}")],
             ]
         ),
     )
@@ -446,10 +434,5 @@ async def acc_learning_stop(c):
     await edit(
         c,
         f"⏳ Обучение аккаунта #{aid} останавливается. После сводки временные сообщения будут удалены.",
-        kb(
-            [
-                [("⬅️ К аккаунту", f"acc:view:{aid}")],
-                [("📚 Список аккаунтов", "acc:list")],
-            ]
-        ),
+        kb([]),
     )

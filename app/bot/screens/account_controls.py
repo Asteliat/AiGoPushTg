@@ -95,18 +95,26 @@ async def acc_agents(c: CallbackQuery):
         return
     aid = int(c.data.split(":")[2])
     async with SessionFactory() as db:
-        agents = list((await db.scalars(select(AIAgent).order_by(AIAgent.id))).all())
-    buttons = [
-        [
-            (
-                f"{'⭐ ' if agent.is_default else ''}{agent.name} · {'вкл' if agent.enabled else 'выкл'}",
-                f"acc:setagent:x:{aid}:{agent.id}",
-            )
-        ]
-        for agent in agents
-    ]
-    buttons += [[("Без агента", f"acc:setagent:x:{aid}:0")], [("⬅️ Назад", f"acc:menu:ai:{aid}")]]
-    await edit(c, "🤖 Агент для аккаунта\n\nВыберите ИИ-агента:", kb(buttons))
+        account = await db.get(Account, aid)
+        items = list((await db.scalars(select(AIAgent).order_by(AIAgent.id))).all())
+    if not account:
+        await c.answer("Аккаунт не найден", show_alert=True)
+        return
+    selected = account.ai_agent_id
+    buttons = []
+    for item in items:
+        label = f"{item.name[:32]}{' ⭐' if item.is_default else ''}{' · выкл' if not item.enabled else ''}"
+        buttons.append(
+            [(("✅ " if selected == item.id else "") + label, f"acc:setagent:x:{aid}:{item.id}")]
+        )
+    buttons.append([(("✅ " if not selected else "") + "Без агента", f"acc:setagent:x:{aid}:0")])
+    if not items:
+        buttons.append([("🤖 Открыть ИИ-агентов", "agent:menu")])
+    await edit(
+        c,
+        f"🤖 Агент · {account.display_name}\n\nВыберите агента для аккаунта #{aid}. Текущий выбор отмечен ✅.",
+        kb(buttons),
+    )
 
 
 @router.callback_query(F.data.startswith("acc:setagent:"))
@@ -131,10 +139,26 @@ async def acc_personas(c: CallbackQuery):
         return
     aid = int(c.data.split(":")[2])
     async with SessionFactory() as db:
-        personas = list((await db.scalars(select(Persona).order_by(Persona.id))).all())
-    buttons = [[(persona.name, f"acc:setpersona:x:{aid}:{persona.id}")] for persona in personas]
-    buttons += [[("Без персоны", f"acc:setpersona:x:{aid}:0")], [("⬅️ Назад", f"acc:menu:ai:{aid}")]]
-    await edit(c, "🎭 Персона для аккаунта\n\nВыберите персону:", kb(buttons))
+        account = await db.get(Account, aid)
+        items = list((await db.scalars(select(Persona).order_by(Persona.id))).all())
+    if not account:
+        await c.answer("Аккаунт не найден", show_alert=True)
+        return
+    selected = account.persona_id
+    buttons = []
+    for item in items:
+        label = item.name[:36]
+        buttons.append(
+            [(("✅ " if selected == item.id else "") + label, f"acc:setpersona:x:{aid}:{item.id}")]
+        )
+    buttons.append([(("✅ " if not selected else "") + "Без персоны", f"acc:setpersona:x:{aid}:0")])
+    if not items:
+        buttons.append([("🎭 Открыть персоны", "persona:menu")])
+    await edit(
+        c,
+        f"🎭 Персона · {account.display_name}\n\nВыберите персону для аккаунта #{aid}. Текущий выбор отмечен ✅.",
+        kb(buttons),
+    )
 
 
 @router.callback_query(F.data.startswith("acc:setpersona:"))

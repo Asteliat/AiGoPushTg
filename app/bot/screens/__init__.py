@@ -32,74 +32,63 @@ from app.bot.screens import (  # noqa: F401  (importing registers handlers)
 )
 
 
-def _part(data: str | None, index: int) -> int:
-    return int((data or "").split(":")[index])
+# Only read-only destinations belong here. A trailing colon accepts one ID by
+# default. Multi-part routes specify the *entire* suffix, excluding any actions.
+register = navigation.register_screen
+register("nav:settings", settings.settings_cb)
+register("captcha:settings", settings.captcha_settings)
+register("challenge:settings", settings.challenge_settings)
+register("joinpolicy:menu", settings.join_floodwait_settings)
+register("logs:menu", settings.logs_menu)
+register("logs:category:", settings.logs_category, "|".join(settings.LOG_CATEGORIES))
+register("runtime:menu", runtime.runtime_settings_menu)
 
+register("tool:menu", tools.tools_menu)
+register("tool:account-settings", tools.account_settings_start)
+register("tool:account-settings:menu", tools.account_settings_menu_callback)
+register("tool:groups", tools.tool_groups_accounts)
+register("tool:channels", channel_search.tool_channels_accounts)
+register("trigger:global", triggers.trigger_global_menu)
+register("trigger:global:add", triggers.trigger_global_add)
+register("trigger:account:", triggers.trigger_account_menu)
+register("trigger:view:", triggers.trigger_view)
 
-def _register_returns() -> None:
-    """Screens reachable again after a cancelled input step."""
-    navigation.register_screen("tool:menu", tools.tools_menu)
-    navigation.register_screen("tool:account-settings", tools.account_settings_start)
-    navigation.register_screen("trigger:global", lambda c: triggers.trigger_screen(c, "global"))
-    navigation.register_screen(
-        "trigger:account:", lambda c: triggers.trigger_screen(c, "account", _part(c.data, 2))
-    )
-    navigation.register_screen("acc:list", accounts.acc_list)
-    navigation.register_screen("acc:view:", account_card.acc_view)
-    navigation.register_screen("acc:menu:ai:", account_menus.acc_ai_menu)
-    navigation.register_screen("acc:menu:learn:", account_menus.acc_learn_menu)
-    navigation.register_screen("acc:profile:", account_menus.acc_profile)
-    navigation.register_screen(
-        "acc:runtime:menu:", lambda c: runtime.account_runtime_menu(c, _part(c.data, 3))
-    )
-    navigation.register_screen(
-        "acc:learnprompt:", lambda c: learning.acc_learning_prompt(c, _part(c.data, 2))
-    )
-    navigation.register_screen(
-        "acc:learn:", lambda c: learning.acc_learning_menu(c, _part(c.data, 2))
-    )
-    navigation.register_screen(
-        "acc:proxysettings:", lambda c: account_network.acc_proxy_settings(c, _part(c.data, 2))
-    )
-    navigation.register_screen(
-        "channel:account:", lambda c: channels.channel_account_screen(c, _part(c.data, 2))
-    )
-    navigation.register_screen(
-        "channel:gsettings:",
-        lambda c: channels.channel_settings_screen(c, "global", _part(c.data, 2)),
-    )
-    navigation.register_screen(
-        "channel:csettings:",
-        lambda c: channels.channel_settings_screen(c, "channel", _part(c.data, 2)),
-    )
-    navigation.register_screen(
-        "chat:account:",
-        lambda c: chats.chat_account_screen(
-            c, _part(c.data, 2), _part(c.data, 3) if len((c.data or "").split(":")) > 3 else 0
-        ),
-    )
-    navigation.register_screen("agent:menu", agents.agents_cb)
-    navigation.register_screen("agent:view:", lambda c: agents.agent_view(c, _part(c.data, 2)))
-    navigation.register_screen(
-        "agent:runtime:menu:", lambda c: runtime.agent_runtime_menu(c, _part(c.data, 3))
-    )
-    navigation.register_screen("persona:menu", personas.persona_menu)
-    navigation.register_screen(
-        "persona:view:", lambda c: personas.persona_view(c, _part(c.data, 2))
-    )
-    navigation.register_screen("example:menu", examples.example_menu)
-    navigation.register_screen(
-        "example:account:", lambda c: examples.account_examples(c, _part(c.data, 2))
-    )
-    navigation.register_screen(
-        "example:view:", lambda c: examples.example_view(c, _part(c.data, 2))
-    )
-    navigation.register_screen("logs:menu", settings.logs_menu)
-    navigation.register_screen(
-        "logs:category:", lambda c: settings.logs_category(c, (c.data or "").split(":")[2])
-    )
-    navigation.register_screen("runtime:menu", runtime.runtime_settings_menu)
-    navigation.register_screen("channel:menu", channels.channels_legacy_redirect)
+register("acc:list", accounts.acc_list)
+register("acc:list:", accounts.acc_list)
+register("acc:status:", accounts.acc_status, r"(?:work|training|idle)(?::[0-9]+)?")
+register("acc:add", login.acc_add)
+register("acc:view:", account_card.acc_view)
+register("acc:menu:ai:", account_menus.acc_ai_menu)
+register("acc:agents:", account_controls.acc_agents)
+register("acc:personas:", account_controls.acc_personas)
+register("acc:menu:learn:", account_menus.acc_learn_menu)
+register("acc:profile:", account_menus.acc_profile)
+register("acc:runtime:menu:", runtime.account_runtime_menu_cb)
+register("acc:learnprompt:", learning.acc_learning_prompt)
+register("acc:learn:", learning.acc_learning_menu)
+register("acc:proxysettings:", account_network.acc_proxy_settings)
 
+register("agent:menu", agents.agents_cb)
+register("agent:view:", agents.agent_view)
+register("agent:assignall", agents.assign_all_menu)
+register("agent:runtime:menu:", runtime.agent_runtime_menu_cb)
+register("persona:menu", personas.persona_menu)
+register("persona:view:", personas.persona_view)
+register("example:menu", examples.example_menu)
+register("example:menu:", examples.example_menu)
+register("example:account:", examples.account_examples, r"[0-9]+(?::[0-9]+)?")
+register("example:view:", examples.example_view)
 
-_register_returns()
+register("chat:account:", chats.chat_account, r"[0-9]+(?::[0-9]+)?")
+register("chat:page:", chats.chat_candidate_page, r"[0-9]+:[0-9]+")
+register("channel:page:", channel_search.channel_candidate_page, r"[0-9]+:[0-9]+")
+register("channel:menu", channels.channels_legacy_redirect)
+register("channel:account:", channels.channel_account, r"[0-9]+(?::[0-9]+)?")
+register("channel:gsettings:", channels.channel_global_settings)
+register("channel:csettings:", channels.channel_custom_settings)
+register("channel:open:", channels.channel_open, r"[0-9]+:-?[0-9]+")
+register("channel:history:", channels.channel_history)
+register("channel:analysis:", channels.channel_analysis_view)
+register("channel:commentpolicy:open:", channels.channel_comment_policy_open, r"[gc]:[0-9]+")
+register("channel:commentpolicy:config:", channels.channel_comment_policy_config, r"[gc]:[0-9]+")
+register("channel:chatreplies:info:", channels.channel_chat_replies_info, r"[gc]:[0-9]+")

@@ -54,14 +54,13 @@ async def acc_add(c, state: FSMContext):
     await state.clear()
     await edit(
         c,
-        "Выберите способ подключения:",
+        "➕ Добавить аккаунт\n\nВыберите способ входа и подключение.",
         kb(
             [
                 [("📷 QR · без прокси", "acc:add:direct")],
                 [("🌐 QR · через прокси", "acc:add:proxy")],
                 [("📱 Номер телефона · без прокси", "acc:add:phone:direct")],
                 [("📱 Номер телефона · через прокси", "acc:add:phone:proxy")],
-                [("⬅️ Назад", "acc:list")],
             ]
         ),
     )
@@ -83,6 +82,7 @@ async def start_qr_login(bot, uid, state: FSMContext, proxy_config=None):
             await bot.send_message(uid, str(exc), reply_markup=MAIN)
         return
     await state.clear()
+    await state.update_data(return_callback="acc:add")
     if not await edit_anchor(
         bot, ui_data, "Готовлю QR-вход…", kb([[("❌ Отменить подключение", "nav:cancel")]])
     ):
@@ -142,7 +142,7 @@ async def acc_add_proxy(c, state: FSMContext):
         kb(
             [
                 [("SOCKS5", "proxy:type:socks5"), ("HTTP", "proxy:type:http")],
-                [("⬅️ Назад", "acc:add")],
+                [("❌ Отмена", "nav:cancel")],
             ]
         ),
     )
@@ -198,7 +198,7 @@ async def acc_add_phone_proxy(c: CallbackQuery, state: FSMContext):
         kb(
             [
                 [("SOCKS5", "proxy:type:socks5"), ("HTTP", "proxy:type:http")],
-                [("⬅️ Назад", "acc:add")],
+                [("❌ Отмена", "nav:cancel")],
             ]
         ),
     )
@@ -336,7 +336,6 @@ async def save_account_proxy(m: Message, state: FSMContext, config: dict):
         kb(
             [
                 [("🌐 Настройки прокси", f"acc:proxysettings:{aid}")],
-                [("👤 К аккаунту", f"acc:view:{aid}"), ("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -499,7 +498,7 @@ async def save_phone_account(uid: int, state: FSMContext, bot):
         bot,
         ui_data,
         text,
-        kb([[("👤 Открыть аккаунты", "acc:list")], [("🏠 Главное меню", "nav:home")]]),
+        kb([[("👤 Открыть аккаунты", "acc:list")]]),
     ):
         await bot.send_message(uid, text, reply_markup=MAIN)
 
@@ -659,7 +658,7 @@ async def qr_login(bot, uid, proxy_config=None, encrypted_proxy=None, ui_data=No
             bot,
             ui_data or {},
             result_text,
-            kb([[("👤 Открыть аккаунты", "acc:list")], [("🏠 Главное меню", "nav:home")]]),
+            kb([[("👤 Открыть аккаунты", "acc:list")]]),
         ):
             await bot.send_message(uid, result_text, reply_markup=MAIN)
     except asyncio.CancelledError:
@@ -770,7 +769,7 @@ async def qr_password_received(m: Message, state: FSMContext):
             m.bot,
             ui_data,
             result_text,
-            kb([[("👤 Открыть аккаунты", "acc:list")], [("🏠 Главное меню", "nav:home")]]),
+            kb([[("👤 Открыть аккаунты", "acc:list")]]),
         ):
             await m.answer(result_text, reply_markup=MAIN)
     except Exception as exc:

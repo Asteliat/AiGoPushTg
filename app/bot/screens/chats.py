@@ -17,6 +17,7 @@ from app.bot.core import edit
 from app.bot.core import edit_anchor
 from app.bot.core import isolated_telegram_client
 from app.bot.core import kb
+from app.bot.core import page_buttons
 from app.bot.core import perform_join_request
 from app.bot.core import private
 from app.bot.core import prompt_message
@@ -60,14 +61,13 @@ def _candidate_keyboard(aid: int, candidates: list[dict], offset: int = 0):
         rows.append([(f"🔎 {title}{suffix}"[:60], f"chat:candidate:{aid}:{i}")])
     navigation = []
     if offset > 0:
-        navigation.append(("⬅️ Назад", f"chat:page:{aid}:{max(0, offset - 12)}"))
+        navigation.append(("‹ Предыдущая", f"chat:page:{aid}:{max(0, offset - 12)}"))
     if offset + 12 < len(candidates):
-        navigation.append(("➡️ Ещё результаты", f"chat:page:{aid}:{offset + 12}"))
+        navigation.append(("Следующая ›", f"chat:page:{aid}:{offset + 12}"))
     if navigation:
         rows.append(navigation)
     if any(item.get("verified") and item.get("link") for item in candidates):
         rows.append([("🔗 Показать ссылками", f"chat:links:{aid}")])
-    rows += [[("⬅️ Инструменты", "tool:menu"), ("🏠 Главное меню", "nav:home")]]
     return kb(rows)
 
 
@@ -86,7 +86,7 @@ async def chat_search_start(c, state: FSMContext):
     await state.update_data(
         ui_chat_id=c.message.chat.id,
         ui_message_id=c.message.message_id,
-        return_callback="tool:menu",
+        return_callback="tool:groups",
         chat_search_account_id=aid,
     )
     await state.set_state(Flow.chat_search_query)
@@ -133,11 +133,10 @@ async def chat_search_query(m: Message, state: FSMContext):
         "1/3 · Ищу через подключённые аккаунты и несколько поисковиков…\n"
         "2/3 · Объединяю результаты и проверяю ссылки через Telegram API.\n"
         "Если поисковик ограничивает запросы, остальные продолжают работу.",
-        kb([[("⬅️ Инструменты", "tool:menu")]]),
+        kb([]),
     )
 
     try:
-
         raw_candidates = await collect_candidates(
             account_ids,
             query,
@@ -153,7 +152,7 @@ async def chat_search_query(m: Message, state: FSMContext):
             f"Кандидатов собрано: {len(raw_candidates)}\n"
             "Проверяю тип каждого чата непосредственно в Telegram. "
             "Каналы и нерабочие ссылки отбрасываются.",
-            kb([[("⬅️ Инструменты", "tool:menu")]]),
+            kb([]),
         )
         candidates = await _verify_group_candidates_isolated(aid, raw_candidates, concurrency=4)
     except Exception as exc:
@@ -173,7 +172,6 @@ async def chat_search_query(m: Message, state: FSMContext):
                             "tool:groups:all" if len(account_ids) > 1 else f"chat:search:{aid}",
                         )
                     ],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -197,7 +195,6 @@ async def chat_search_query(m: Message, state: FSMContext):
                             "tool:groups:all" if len(account_ids) > 1 else f"chat:search:{aid}",
                         )
                     ],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -223,7 +220,13 @@ async def chat_search_query(m: Message, state: FSMContext):
             else ("приватная группа" if item.get("kind") == "invite" else "группа")
         )
         lines.append(f"{i}. {str(item.get('title') or 'Группа')[:75]} · {members} · {kind_label}")
-    await edit_anchor(m.bot, anchor, "\n".join(lines), _candidate_keyboard(aid, candidates, 0))
+    await edit_anchor(
+        m.bot,
+        anchor,
+        "\n".join(lines),
+        _candidate_keyboard(aid, candidates, 0),
+        screen=f"chat:page:{aid}:0",
+    )
 
 
 @router.callback_query(F.data.startswith("chat:links:"))
@@ -274,7 +277,7 @@ async def chat_discover_links(c):
         c.bot,
         anchor,
         f"🧭 Глубокий поиск ссылок · аккаунт #{aid}\n\nПросматриваю до 5 000 последних сообщений в каждой группе, где состоит аккаунт. Сканирование может занять значительное время.",
-        kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+        kb([]),
     )
     scan_stats = {"groups": 0, "messages": 0, "links": 0}
 
@@ -285,7 +288,7 @@ async def chat_discover_links(c):
         progress_text = f"🧭 Глубокий поиск ссылок · аккаунт #{aid}\n\nГрупп обработано: {groups}\nСообщений просмотрено: {messages:,}\nУникальных ссылок найдено: {links}\n\nСканирование продолжается…".replace(
             ",", " "
         )
-        await edit_anchor(c.bot, anchor, progress_text, kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]))
+        await edit_anchor(c.bot, anchor, progress_text, kb([]))
 
     try:
         async with isolated_account_client(aid) as (_account, client):
@@ -300,7 +303,7 @@ async def chat_discover_links(c):
             c.bot,
             {"ui_chat_id": c.message.chat.id, "ui_message_id": c.message.message_id},
             f"Не удалось найти ссылки: {str(exc)[:180]}",
-            kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+            kb([]),
         )
         return
     CHAT_CANDIDATES[(c.from_user.id, aid)] = candidates
@@ -312,7 +315,6 @@ async def chat_discover_links(c):
             kb(
                 [
                     [("🔎 Поиск публичных групп", f"chat:search:{aid}")],
-                    [("⬅️ К аккаунту", f"acc:view:{aid}")],
                 ]
             ),
         )
@@ -333,6 +335,7 @@ async def chat_discover_links(c):
         {"ui_chat_id": c.message.chat.id, "ui_message_id": c.message.message_id},
         "\n".join(lines),
         _candidate_keyboard(aid, candidates, 0),
+        screen=f"chat:page:{aid}:0",
     )
 
 
@@ -347,12 +350,12 @@ async def chat_candidate_page(c):
         await edit(
             c,
             "Результаты больше не сохранены. Запустите поиск ещё раз.",
-            kb([[("🔎 Поиск групп", f"chat:search:{aid}")], [("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+            kb([[("🔎 Поиск групп", f"chat:search:{aid}")]]),
         )
         return
     page = candidates[offset : offset + 12]
     lines = [
-        f"Найденные группы · аккаунт #{aid}",
+        "🔎 Результаты · чаты",
         f"Показаны {offset + 1}–{min(offset + 12, len(candidates))} из {len(candidates)}",
         "",
         "Выберите результат для проверки.",
@@ -379,7 +382,6 @@ async def chat_candidate_preview(c):
             kb(
                 [
                     [("🔎 Новый поиск", f"chat:search:{aid}")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -423,12 +425,7 @@ async def chat_candidate_preview(c):
         await edit(
             c,
             f"Не удалось проверить ссылку:\n{str(exc)[:220]}",
-            kb(
-                [
-                    [("⬅️ К результатам", f"chat:results:{aid}")],
-                    [("⬅️ К аккаунту", f"acc:view:{aid}")],
-                ]
-            ),
+            kb([]),
         )
         return
     CHAT_PENDING_JOIN[(c.from_user.id, aid)] = {
@@ -451,8 +448,6 @@ async def chat_candidate_preview(c):
         kb(
             [
                 [("✅ Подтвердить вступление", f"chat:joinconfirm:{aid}")],
-                [("⬅️ К результатам", f"chat:results:{aid}")],
-                [("⬅️ К аккаунту", f"acc:view:{aid}")],
             ]
         ),
     )
@@ -468,13 +463,15 @@ async def chat_results_back(c):
         await edit(
             c,
             "Результаты больше не сохранены. Запустите поиск ещё раз.",
-            kb([[("🔎 Поиск групп", f"chat:search:{aid}")], [("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+            kb([[("🔎 Поиск групп", f"chat:search:{aid}")]]),
         )
         return
     lines = [f"Найденные кандидаты · аккаунт #{aid}", "", "Выберите группу для проверки."]
     for i, item in enumerate(candidates[:12], 1):
         lines.append(f"{i}. {str(item.get('title') or item.get('link') or 'Группа')[:70]}")
-    await edit(c, "\n".join(lines), _candidate_keyboard(aid, candidates, 0))
+    await edit(
+        c, "\n".join(lines), _candidate_keyboard(aid, candidates, 0), screen=f"chat:page:{aid}:0"
+    )
 
 
 @router.callback_query(F.data.startswith("chat:joinlink:"))
@@ -561,7 +558,6 @@ async def chat_join_link_input(m: Message, state: FSMContext):
             kb(
                 [
                     [("🔗 Ввести другую ссылку", f"chat:joinlink:{aid}")],
-                    [("⬅️ К аккаунту", f"acc:view:{aid}")],
                 ]
             ),
         )
@@ -590,7 +586,6 @@ async def chat_join_link_input(m: Message, state: FSMContext):
                 [
                     [("✅ Подтвердить подписку", f"channel:joinconfirm:{aid}")],
                     [("🔗 Другая ссылка", f"chat:joinlink:{aid}")],
-                    [("⬅️ К аккаунту", f"acc:view:{aid}")],
                 ]
             ),
         )
@@ -618,7 +613,6 @@ async def chat_join_link_input(m: Message, state: FSMContext):
             [
                 [("✅ Подтвердить вступление", f"chat:joinconfirm:{aid}")],
                 [("🔗 Другая ссылка", f"chat:joinlink:{aid}")],
-                [("⬅️ К аккаунту", f"acc:view:{aid}")],
             ]
         ),
     )
@@ -662,7 +656,7 @@ async def chat_join_confirm(c):
                     await edit(
                         c,
                         f"⏳ Telegram временно ограничил вступления. Жду {seconds} сек., затем повторю вступление в группу «{pending['title']}»…",
-                        kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+                        kb([]),
                     )
 
                 join_result = await perform_join_request(
@@ -680,7 +674,7 @@ async def chat_join_confirm(c):
                     await edit(
                         c,
                         f"⏳ Telegram временно ограничил вступления. Жду {seconds} сек., затем повторю вступление в группу «{pending['title']}»…",
-                        kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+                        kb([]),
                     )
 
                 joined = await perform_join_request(
@@ -728,7 +722,6 @@ async def chat_join_confirm(c):
                     kb(
                         [
                             [("🔁 Проверить после одобрения", f"chat:joinlink:{aid}")],
-                            [("⬅️ К аккаунту", f"acc:view:{aid}")],
                         ]
                     ),
                 )
@@ -748,7 +741,6 @@ async def chat_join_confirm(c):
                 kb(
                     [
                         [("🔗 Другая ссылка", f"chat:joinlink:{aid}")],
-                        [("⬅️ К аккаунту", f"acc:view:{aid}")],
                     ]
                 ),
             )
@@ -764,7 +756,6 @@ async def chat_join_confirm(c):
                 kb(
                     [
                         [("🔗 Ввести пригласительную ссылку", f"chat:joinlink:{aid}")],
-                        [("⬅️ К аккаунту", f"acc:view:{aid}")],
                     ]
                 ),
             )
@@ -776,7 +767,6 @@ async def chat_join_confirm(c):
                 kb(
                     [
                         [("🔗 Проверить другую ссылку", f"chat:joinlink:{aid}")],
-                        [("⬅️ К аккаунту", f"acc:view:{aid}")],
                     ]
                 ),
             )
@@ -800,7 +790,7 @@ async def chat_join_confirm(c):
                 await edit(
                     c,
                     f"Аккаунт уже состоит в группе, но не удалось обновить её в списке: {type(nested).__name__}.",
-                    kb([[("⬅️ К аккаунту", f"acc:view:{aid}")]]),
+                    kb([]),
                 )
                 return
         else:
@@ -810,7 +800,6 @@ async def chat_join_confirm(c):
                 kb(
                     [
                         [("🔗 Другая ссылка", f"chat:joinlink:{aid}")],
-                        [("⬅️ К аккаунту", f"acc:view:{aid}")],
                     ]
                 ),
             )
@@ -822,7 +811,6 @@ async def chat_join_confirm(c):
             kb(
                 [
                     [("🔗 Проверить ссылку ещё раз", f"chat:joinlink:{aid}")],
-                    [("⬅️ К аккаунту", f"acc:view:{aid}")],
                 ]
             ),
         )
@@ -863,7 +851,6 @@ async def chat_join_confirm(c):
             [
                 [("💬 Чаты аккаунта", f"chat:account:{aid}:0")],
                 [("👤 К аккаунту", f"acc:view:{aid}")],
-                [("🏠 Главное меню", "nav:home")],
             ]
         ),
     )
@@ -876,7 +863,7 @@ async def chats_legacy_redirect(c):
     await edit(
         c,
         "Управление чатами теперь находится внутри карточки аккаунта.",
-        kb([[("👤 К аккаунтам", "acc:list")], [("🏠 Главное меню", "nav:home")]]),
+        kb([[("👤 К аккаунтам", "acc:list")]]),
     )
 
 
@@ -927,22 +914,15 @@ async def chat_account_screen(c, aid, page=0):
         ]
         for row in visible
     ]
-    nav = []
-    if page > 0:
-        nav.append(("⬅️ Назад", f"chat:account:{aid}:{page - 1}"))
-    if page < max_page:
-        nav.append(("➡️ Далее", f"chat:account:{aid}:{page + 1}"))
-    if nav:
-        rows.append(nav)
+    rows.extend(page_buttons(f"chat:account:{aid}", page, max_page + 1))
     rows += [
         [
             (
-                "↻ Загрузить чаты" if not bindings else "↻ Обновить список чатов",
+                "↻ Загрузить чаты" if not bindings else "↻ Обновить чаты",
                 f"chat:load:{aid}:{page}",
             )
         ],
         [("🧭 Поиск ссылок", f"chat:discover:{aid}")],
-        [("⬅️ К аккаунту", f"acc:view:{aid}")],
     ]
     hint = (
         "Сначала нажмите «Загрузить чаты»."
@@ -953,6 +933,7 @@ async def chat_account_screen(c, aid, page=0):
         c,
         f"💬 Чаты · {account.display_name} · страница {page + 1}/{max_page + 1}\n\n{hint}\n🟢 — включён · ⚪ — выключен",
         kb(rows),
+        screen=f"chat:account:{aid}:{page}",
     )
 
 

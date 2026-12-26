@@ -25,8 +25,8 @@ from aiogram.types import Message
 from sqlalchemy import select
 
 
-def trigger_back_callback(scope: str, account_id: int | None = None) -> str:
-    return f"acc:view:{account_id}" if scope == "account" else "tool:menu"
+def trigger_list_callback(scope: str, account_id: int | None = None) -> str:
+    return f"trigger:account:{account_id}" if scope == "account" else "trigger:global"
 
 
 def trigger_rule_title(rule: TriggerRule) -> str:
@@ -88,23 +88,27 @@ async def trigger_screen(c: CallbackQuery, scope: str, account_id: int | None = 
     rows = []
     if not rules:
         lines.append("Триггеры пока не добавлены.")
+    else:
+        lines.append(f"Правил: {len(rules)} · 🟢 — включён · ⚪ — выключен")
+        lines.append("Откройте правило, чтобы увидеть слова, инструкцию ИИ и паузы.")
     for rule in rules:
         state = "🟢" if rule.enabled else "⚪"
         apply_text = ""
         if scope == "global":
             apply_text = " · все аккаунты" if rule.apply_mode == "all" else " · без локальных"
-        lines.append(
-            f"{state} #{rule.id} · {trigger_rule_title(rule)}{apply_text}\n"
-            f"Пауза триггера: {format_trigger_duration(rule.cooldown_seconds)}\n"
-            f"Пауза между сообщениями: {format_trigger_duration(rule.message_cooldown_seconds)}"
+        rows.append(
+            [
+                (
+                    f"{state} #{rule.id} · {trigger_rule_title(rule)}{apply_text}"[:60],
+                    f"trigger:view:{rule.id}",
+                )
+            ]
         )
-        rows.append([(f"{state} {trigger_rule_title(rule)}", f"trigger:view:{rule.id}")])
     if scope == "account":
         rows.append([("➕ Добавить триггер", f"trigger:add:account:{account_id}")])
     else:
         rows.append([("➕ Добавить глобальный триггер", "trigger:global:add")])
-    rows.append([("⬅️ Назад", trigger_back_callback(scope, account_id))])
-    await edit(c, "\n".join(lines), kb(rows))
+    await edit(c, "\n".join(lines), kb(rows), screen=trigger_list_callback(scope, account_id))
 
 
 @router.callback_query(F.data == "trigger:global:add")
@@ -113,12 +117,11 @@ async def trigger_global_add(c: CallbackQuery):
         return
     await edit(
         c,
-        "Как распространить новый глобальный триггер?",
+        "🎯 Новый глобальный триггер\n\nКак распространить правило?",
         kb(
             [
                 [("Добавить аккаунтам без своих триггеров", "trigger:global:empty")],
                 [("Добавить всем аккаунтам без исключения", "trigger:global:all")],
-                [("⬅️ К глобальным триггерам", "trigger:global")],
             ]
         ),
     )
@@ -130,15 +133,15 @@ async def trigger_global_all_confirm(c: CallbackQuery):
         return
     await edit(
         c,
-        "⚠️ Подтвердите добавление глобального триггера для всех аккаунтов.\n\n"
+        "⚠️ Подтверждение\n\n"
         "Глобальное правило станет доступно каждому аккаунту. При совпадении локального триггера "
         "аккаунта локальное правило всё равно будет иметь приоритет. Продолжить?",
         kb(
             [
                 [("✅ Да, для всех аккаунтов", "trigger:global:allconfirm")],
-                [("❌ Отмена", "trigger:global")],
             ]
         ),
+        cancel_to="trigger:global:add",
     )
 
 
@@ -153,7 +156,7 @@ async def trigger_add_start(
         ui_chat_id=c.message.chat.id,
         ui_message_id=c.message.message_id,
         return_callback=(
-            f"trigger:account:{account_id}" if scope == "account" else "trigger:global"
+            f"trigger:account:{account_id}" if scope == "account" else "trigger:global:add"
         ),
     )
     await state.set_state(Flow.trigger_terms)
@@ -288,18 +291,18 @@ async def trigger_message_cooldown_received(m: Message, state: FSMContext):
         )
         db.add(rule)
         await db.commit()
-    scope = data["trigger_scope"]
-    account_id = data.get("trigger_account_id")
     await finish_prompt(
         m,
         state,
-        "✅ Триггер сохранён. Подключённые аккаунты начнут учитывать его сразу.",
+        "✅ Триггер сохранён\n\nПодключённые аккаунты начнут учитывать его сразу.",
         kb(
             [
                 [
                     (
-                        "🎯 К списку триггеров",
-                        f"trigger:account:{account_id}" if scope == "account" else "trigger:global",
+                        "🎯 К правилам",
+                        trigger_list_callback(
+                            data["trigger_scope"], data.get("trigger_account_id")
+                        ),
                     )
                 ]
             ]
@@ -334,17 +337,30 @@ async def trigger_rule_screen(c: CallbackQuery, rule_id: int):
         )
         if scope == "global":
             text += f"\nПрименение: {apply_mode}"
-    back = f"trigger:account:{account_id}" if scope == "account" else "trigger:global"
     rows = [
         [("✏️ Изменить слова", f"trigger:edit:terms:{rule_id}")],
         [("✏️ Изменить инструкцию ИИ", f"trigger:edit:response:{rule_id}")],
-        [("⏱ Пауза триггера", f"trigger:edit:cooldown_seconds:{rule_id}")],
-        [("⏱ Пауза между сообщениями", f"trigger:edit:message_cooldown_seconds:{rule_id}")],
-        [("🔴 Выключить" if rule.enabled else "🟢 Включить", f"trigger:toggle:{rule_id}")],
+        [
+            (
+                f"⏱ Пауза триггера · {format_trigger_duration(rule.cooldown_seconds)}",
+                f"trigger:edit:cooldown_seconds:{rule_id}",
+            )
+        ],
+        [
+            (
+                f"⏱ Пауза между сообщениями · {format_trigger_duration(rule.message_cooldown_seconds)}",
+                f"trigger:edit:message_cooldown_seconds:{rule_id}",
+            )
+        ],
+        [
+            (
+                "⚪ Выключить правило" if rule.enabled else "🟢 Включить правило",
+                f"trigger:toggle:{rule_id}",
+            )
+        ],
         [("🗑 Удалить", f"trigger:delete:{rule_id}")],
-        [("⬅️ Назад", back)],
     ]
-    await edit(c, text, kb(rows))
+    await edit(c, text[:4096], kb(rows), screen=f"trigger:view:{rule_id}")
 
 
 @router.callback_query(F.data.startswith("trigger:view:"))
@@ -367,13 +383,11 @@ async def trigger_edit_start(c: CallbackQuery, state: FSMContext):
         if not rule:
             await c.answer("Триггер не найден.", show_alert=True)
             return
-        scope = "global" if rule.account_id is None else "account"
-        back = f"trigger:account:{rule.account_id}" if scope == "account" else "trigger:global"
     await state.clear()
     await state.update_data(
         trigger_edit_id=int(rule_raw),
         trigger_edit_field=field,
-        return_callback=back,
+        return_callback=f"trigger:view:{rule_raw}",
         ui_chat_id=c.message.chat.id,
         ui_message_id=c.message.message_id,
     )
@@ -427,16 +441,11 @@ async def trigger_edit_value_received(m: Message, state: FSMContext):
         }[field]
         setattr(rule, attr, value)
         await db.commit()
-    rule_id = data["trigger_edit_id"]
     await finish_prompt(
         m,
         state,
         "✅ Настройка триггера обновлена.",
-        kb(
-            [
-                [("🎯 Открыть триггер", f"trigger:view:{rule_id}")],
-            ]
-        ),
+        kb([]),
     )
 
 
@@ -468,13 +477,13 @@ async def trigger_delete_confirm(c: CallbackQuery):
         title = trigger_rule_title(rule)
     await edit(
         c,
-        f"Удалить триггер «{title}»?",
+        f"🗑 Удаление триггера\n\n«{title}» · #{rule_id}\n\nПравило удаляется безвозвратно.",
         kb(
             [
-                [("🗑 Да, удалить", f"trigger:deleteconfirm:{rule_id}")],
-                [("⬅️ Отмена", f"trigger:view:{rule_id}")],
+                [("✅ Да, удалить", f"trigger:deleteconfirm:{rule_id}")],
             ]
         ),
+        cancel_to=f"trigger:view:{rule_id}",
     )
 
 
@@ -488,14 +497,8 @@ async def trigger_delete(c: CallbackQuery):
         if not rule:
             await c.answer("Триггер уже удалён.", show_alert=True)
             return
-        back = (
-            f"trigger:account:{rule.account_id}"
-            if rule.account_id is not None
-            else "trigger:global"
-        )
+        scope = "account" if rule.account_id is not None else "global"
+        account_id = rule.account_id
         await db.delete(rule)
         await db.commit()
-    if back.startswith("trigger:account:"):
-        await trigger_screen(c, "account", int(back.split(":")[2]))
-    else:
-        await trigger_screen(c, "global")
+    await trigger_screen(c, scope, account_id)

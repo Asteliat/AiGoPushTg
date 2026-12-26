@@ -8,7 +8,6 @@ from app.bot.core import check_cb
 from app.bot.core import check_msg
 from app.bot.core import delete_msg
 from app.bot.core import edit
-from app.bot.core import finish_prompt_keep_state
 from app.bot.core import kb
 from app.bot.core import private
 from app.bot.core import prompt_message
@@ -91,7 +90,6 @@ async def manual_message_text_received(m: Message, state: FSMContext):
         return
     data = await state.get_data()
     message_text = (m.text or "").strip()
-    await delete_msg(m)
     if not message_text or len(message_text) > 4096:
         await prompt_message(
             m,
@@ -103,7 +101,7 @@ async def manual_message_text_received(m: Message, state: FSMContext):
     target = data.get("manual_message_target") or ""
     await state.update_data(manual_message_body=message_text)
     await state.set_state(Flow.manual_message_confirm)
-    await finish_prompt_keep_state(
+    await prompt_message(
         m,
         state,
         "📨 Подтвердите отправку\n\n"
@@ -123,7 +121,6 @@ async def manual_message_text_received(m: Message, state: FSMContext):
             ]
         ),
     )
-    await state.set_state(Flow.manual_message_confirm)
 
 
 @router.callback_query(F.data.startswith("acc:sendmessage:confirm:"))
@@ -154,12 +151,7 @@ async def acc_send_message_confirm(c: CallbackQuery, state: FSMContext):
         await edit(
             c,
             f"⏳ Telegram ограничил отправку. Повторите не раньше чем через {int(exc.seconds)} сек.",
-            kb(
-                [
-                    [("↩️ К аккаунту", f"acc:view:{aid}")],
-                    [("🏠 Главное меню", "nav:home")],
-                ]
-            ),
+            kb([]),
             answer_callback=False,
         )
         return
@@ -171,8 +163,7 @@ async def acc_send_message_confirm(c: CallbackQuery, state: FSMContext):
             kb(
                 [
                     [("🔁 Повторить отправку", f"acc:sendmessage:confirm:{aid}")],
-                    [("↩️ К аккаунту", f"acc:view:{aid}")],
-                    [("🏠 Главное меню", "nav:home")],
+                    [("❌ Отмена", "nav:cancel")],
                 ]
             ),
             answer_callback=False,
@@ -186,8 +177,6 @@ async def acc_send_message_confirm(c: CallbackQuery, state: FSMContext):
         kb(
             [
                 [("✉️ Отправить ещё", f"acc:sendmessage:{aid}")],
-                [("👤 К аккаунту", f"acc:view:{aid}")],
-                [("🏠 Главное меню", "nav:home")],
             ]
         ),
         answer_callback=False,

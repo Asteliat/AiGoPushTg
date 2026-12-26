@@ -29,26 +29,67 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 from aiogram.types import Message
 
+MODE_LABELS = {
+    ChallengeMode.AUTO: "авто",
+    ChallengeMode.NOTIFY: "уведомления",
+    ChallengeMode.OFF: "выключены",
+}
+FLOODWAIT_LABELS = {"wait": "ждать", "stop": "остановить"}
+
+
+def _mark(selected: bool) -> str:
+    """The only marker a selected option gets."""
+    return "✅ " if selected else ""
+
+
+def _count(value: int, one: str, few: str, many: str) -> str:
+    tail = value % 100
+    if 11 <= tail <= 14:
+        return many
+    tail %= 10
+    if tail == 1:
+        return one
+    if 2 <= tail <= 4:
+        return few
+    return many
+
+
+def _mode_rows(prefix: str, mode: ChallengeMode):
+    return [
+        [(f"{_mark(mode is value)}{label}", f"{prefix}:{value.value}")]
+        for value, label in (
+            (ChallengeMode.AUTO, "Автоматически"),
+            (ChallengeMode.NOTIFY, "Только уведомлять"),
+            (ChallengeMode.OFF, "Выключить"),
+        )
+    ]
+
 
 @router.callback_query(F.data == "nav:settings")
 async def settings_cb(c: CallbackQuery):
     if not await check_cb(c):
         return
+    captcha_mode = await read_captcha_mode()
+    challenge_mode = await read_challenge_mode()
+    floodwait_mode = await get_join_floodwait_mode()
+    async with SessionFactory() as db:
+        destinations = await _log_destinations(db)
+    total = sum(len(items) for items in destinations.values())
+    word = _count(total, "получатель", "получателя", "получателей")
     await edit(
         c,
         "⚙️ Настройки\n\n"
-        "🎚 Вероятности и паузы — как часто аккаунты отвечают.\n"
-        "⏳ FloodWait — что делать, если Telegram задерживает вступление.\n"
-        "🛡 Проверки — как проходить подтверждения в группах.\n"
-        "🧩 Капчи — ответы на задачи, где нужно ввести число, слово или код с картинки.\n"
-        "🧾 Логи — куда присылать события.\n\n"
-        "Секреты (токен бота, API ID/hash, ключ шифрования) задаются в .env на сервере.",
+        "Эти настройки общие для всех аккаунтов. В карточке агента можно задать "
+        "свои вероятности и паузы.\n\n"
+        "Проверки — подтверждения в группах. Капчи — задачи с текстом или картинкой. "
+        "FloodWait — пауза при ограничении Telegram.",
         kb(
             [
-                [("🎚 Вероятности и паузы", "runtime:menu"), ("⏳ FloodWait", "joinpolicy:menu")],
-                [("🛡 Проверки Telegram", "challenge:settings"), ("🧩 Капчи", "captcha:settings")],
-                [("🧾 Логи", "logs:menu")],
-                [("⬅️ Главное меню", "nav:home")],
+                [("🎚 Вероятности и паузы", "runtime:menu")],
+                [(f"🛡 Проверки · {MODE_LABELS[challenge_mode]}", "challenge:settings")],
+                [(f"🧩 Капчи · {MODE_LABELS[captcha_mode]}", "captcha:settings")],
+                [(f"⏳ FloodWait · {FLOODWAIT_LABELS[floodwait_mode]}", "joinpolicy:menu")],
+                [(f"🧾 Логи · {total} {word}", "logs:menu")],
             ]
         ),
     )
@@ -57,13 +98,11 @@ async def settings_cb(c: CallbackQuery):
 async def _solver_status() -> str:
     """One line about the captcha solver, so a broken setup is visible in the bot."""
     if not cfg.captcha_solver_url.strip():
-        return "Сервис распознавания: не настроен (CAPTCHA_SOLVER_URL пуст)."
-    client = CaptchaSolverClient(
-        url=cfg.captcha_solver_url, timeout=cfg.captcha_solver_timeout
-    )
+        return "Сервис распознавания: не настроен."
+    client = CaptchaSolverClient(url=cfg.captcha_solver_url, timeout=cfg.captcha_solver_timeout)
     health = await client.health()
     if health is None:
-        return f"Сервис распознавания: {cfg.captcha_solver_url} недоступен."
+        return "Сервис распознавания недоступен."
     ocr = "модель картинок загружена" if health.get("ocr") else "без модели картинок"
     return f"Сервис распознавания: работает, {ocr}."
 
@@ -73,34 +112,17 @@ async def captcha_settings(c: CallbackQuery):
     if not await check_cb(c):
         return
     mode = await read_captcha_mode()
-    current = {
-        ChallengeMode.AUTO: "Авто — отвечать сам",
-        ChallengeMode.NOTIFY: "Только уведомлять",
-        ChallengeMode.OFF: "Не реагировать",
-    }[mode]
-
-    def mark(value: ChallengeMode) -> str:
-        return " ✅" if mode is value else ""
-
     solver_line = await _solver_status()
     await edit(
         c,
         "🧩 Капчи\n\n"
-        "Кнопки и переходы в бота настраиваются в «Проверках Telegram». Здесь — капчи, "
-        "где нужно ввести ответ: арифметика, слово из текста, код с картинки, "
-        "«нажмите на N-ю кнопку».\n"
-        "Ответы даёт локальный сервис распознавания. Если он не настроен или не уверен, "
-        "капча уходит оператору.\n"
-        "Капчи с личными данными не решаются никогда.\n\n"
-        f"Сейчас: {current}\n{solver_line}",
-        kb(
-            [
-                [("Авто" + mark(ChallengeMode.AUTO), "captcha:set:auto")],
-                [("Только уведомлять" + mark(ChallengeMode.NOTIFY), "captcha:set:notify")],
-                [("Не реагировать" + mark(ChallengeMode.OFF), "captcha:set:off")],
-                [("⬅️ Настройки", "nav:settings")],
-            ]
-        ),
+        "Ответы на задачи, где нужно ввести число, слово из текста, код с картинки "
+        "или нажать N-ю кнопку. Ответы даёт локальный сервис распознавания; если он "
+        "не настроен или не уверен, капча уходит оператору. Капчи с личными данными "
+        "не решаются никогда.\n\n"
+        f"{solver_line}",
+        kb(_mode_rows("captcha:set", mode)),
+        screen="captcha:settings",
     )
 
 
@@ -114,7 +136,6 @@ async def captcha_settings_save(c: CallbackQuery):
         await c.answer("Неизвестное значение.", show_alert=True)
         return
     await write_captcha_mode(modes[value])
-    await c.answer("Настройка сохранена.")
     await captcha_settings(c)
 
 
@@ -123,31 +144,14 @@ async def challenge_settings(c: CallbackQuery):
     if not await check_cb(c):
         return
     mode = await read_challenge_mode()
-    current = {
-        ChallengeMode.AUTO: "Авто — проходить сам",
-        ChallengeMode.NOTIFY: "Только уведомлять",
-        ChallengeMode.OFF: "Не реагировать",
-    }[mode]
-
-    def mark(value: ChallengeMode) -> str:
-        return " ✅" if mode is value else ""
-
     await edit(
         c,
         "🛡 Проверки Telegram\n\n"
         "В группах боты просят подтвердить, что вы человек: кнопкой в группе или "
-        "переходом в бота.\n"
-        "Авто — аккаунт сам нажимает кнопку, а если нужно, открывает бота и жмёт Start.\n"
-        "Чужие проверки пропускаются молча.\n\n"
-        f"Сейчас: {current}",
-        kb(
-            [
-                [("Авто" + mark(ChallengeMode.AUTO), "challenge:set:auto")],
-                [("Только уведомлять" + mark(ChallengeMode.NOTIFY), "challenge:set:notify")],
-                [("Не реагировать" + mark(ChallengeMode.OFF), "challenge:set:off")],
-                [("⬅️ Настройки", "nav:settings")],
-            ]
-        ),
+        "переходом в бота. Авто — аккаунт сам нажимает кнопку и, если нужно, "
+        "открывает бота и жмёт Start. Чужие проверки пропускаются молча.",
+        kb(_mode_rows("challenge:set", mode)),
+        screen="challenge:settings",
     )
 
 
@@ -161,7 +165,6 @@ async def challenge_settings_save(c: CallbackQuery):
         await c.answer("Неизвестное значение.", show_alert=True)
         return
     await write_challenge_mode(modes[value])
-    await c.answer("Настройка сохранена.")
     await challenge_settings(c)
 
 
@@ -170,21 +173,22 @@ async def join_floodwait_settings(c: CallbackQuery):
     if not await check_cb(c):
         return
     mode = await get_join_floodwait_mode()
-    current = "ждать и продолжать" if mode == "wait" else "остановить вступление"
     await edit(
         c,
         "⏳ FloodWait при вступлении\n\n"
-        f"Сейчас: {current}.\n\n"
-        "Ждать — дождаться срока Telegram и повторить попытку.\n"
-        "Остановить — прервать и показать срок ограничения.\n\n"
+        "Telegram может задержать вступление в группу. Ждать — дождаться срока и "
+        "повторить попытку. Остановить — прервать вступление и показать срок "
+        "ограничения.\n\n"
         "Каждое вступление всё равно требует подтверждения.",
         kb(
             [
-                [("⏳ Ждать и продолжать" + (" ✓" if mode == "wait" else ""), "joinpolicy:set:wait")],
-                [("⛔ Остановить вступление" + (" ✓" if mode == "stop" else ""), "joinpolicy:set:stop")],
-                [("⬅️ Настройки", "nav:settings")],
+                [
+                    (f"{_mark(mode == 'wait')}Ждать", "joinpolicy:set:wait"),
+                    (f"{_mark(mode == 'stop')}Остановить", "joinpolicy:set:stop"),
+                ]
             ]
         ),
+        screen="joinpolicy:menu",
     )
 
 
@@ -193,7 +197,7 @@ async def join_floodwait_settings_save(c: CallbackQuery):
     if not await check_cb(c):
         return
     mode = c.data.rsplit(":", 1)[-1]
-    if mode not in {"wait", "stop"}:
+    if mode not in FLOODWAIT_LABELS:
         await c.answer("Неизвестный режим.", show_alert=True)
         return
     async with SessionFactory() as db:
@@ -203,7 +207,6 @@ async def join_floodwait_settings_save(c: CallbackQuery):
         else:
             db.add(AppSetting(key="join_floodwait_mode", value=mode))
         await db.commit()
-    await c.answer("Настройка сохранена.")
     await join_floodwait_settings(c)
 
 
@@ -239,46 +242,46 @@ def log_ids_from_value(value: str | None) -> list[int]:
     return list(dict.fromkeys(chat_id for chat_id, _ in log_destinations_from_value(value)))
 
 
-async def logs_menu_text():
+def _destination_label(destination: tuple[int, int | None]) -> str:
+    chat_id, thread_id = destination
+    return f"{chat_id} · тема {thread_id}" if thread_id is not None else f"{chat_id} · общий чат"
+
+
+async def _log_destinations(db) -> dict[str, list[tuple[int, int | None]]]:
+    rows: dict[str, list[tuple[int, int | None]]] = {}
+    for category in LOG_CATEGORIES:
+        setting = await db.get(AppSetting, f"log_chat_ids_{category}")
+        destinations = log_destinations_from_value(setting.value if setting else "")
+        if category == "main" and setting is None and cfg.log_chat_id:
+            destinations = [(cfg.log_chat_id, None)]
+        rows[category] = destinations
+    return rows
+
+
+async def _category_destinations(category: str) -> list[tuple[int, int | None]]:
     async with SessionFactory() as db:
-        rows = {}
-        for category in LOG_CATEGORIES:
-            setting = await db.get(AppSetting, f"log_chat_ids_{category}")
-            destinations = log_destinations_from_value(setting.value if setting else "")
-            if category == "main" and setting is None and cfg.log_chat_id:
-                destinations = [(cfg.log_chat_id, None)]
-            rows[category] = destinations
-    lines = [
-        "🧾 Логи",
-        "",
-        "Получатели: ID чата или ID чата:ID темы. Несколько — через запятую.",
-        "",
-    ]
-    for category, label in LOG_CATEGORIES.items():
-        destinations = rows[category]
-        shown = (
-            ", ".join(
-                f"{chat_id}" + (f" · тема {thread_id}" if thread_id is not None else "")
-                for chat_id, thread_id in destinations
-            )
-            if destinations
-            else "не настроено"
-        )
-        lines.append(f"{label}: {shown}")
-    lines += [
-        "",
-        "📌 Основные — берут LOG_CHAT_ID из .env, пока не добавлен свой получатель.",
-    ]
-    return "\n".join(lines)
+        return (await _log_destinations(db))[category]
+
+
+async def logs_menu_text():
+    return (
+        "🧾 Логи\n\n"
+        "Выберите категорию, чтобы добавить или убрать получателя.\n"
+        "Цифра на кнопке — сколько получателей уже добавлено."
+    )
 
 
 @router.callback_query(F.data == "logs:menu")
 async def logs_menu(c: CallbackQuery):
     if not await check_cb(c):
         return
-    rows = [[(label, f"logs:category:{category}")] for category, label in LOG_CATEGORIES.items()]
-    rows += [[("⬅️ Настройки", "nav:settings"), ("🏠 Главное меню", "nav:home")]]
-    await edit(c, await logs_menu_text(), kb(rows))
+    async with SessionFactory() as db:
+        rows = await _log_destinations(db)
+    buttons = [
+        [(f"{label}: {len(rows[category])}", f"logs:category:{category}")]
+        for category, label in LOG_CATEGORIES.items()
+    ]
+    await edit(c, await logs_menu_text(), kb(buttons))
 
 
 @router.callback_query(F.data.startswith("logs:category:"))
@@ -289,17 +292,10 @@ async def logs_category(c: CallbackQuery, category_override: str | None = None):
     if category not in LOG_CATEGORIES:
         await c.answer("Неизвестная категория.", show_alert=True)
         return
-    async with SessionFactory() as db:
-        setting = await db.get(AppSetting, f"log_chat_ids_{category}")
-        destinations = log_destinations_from_value(setting.value if setting else "")
-    if category == "main" and setting is None and cfg.log_chat_id:
-        destinations = [(cfg.log_chat_id, None)]
-    lines = [LOG_CATEGORIES[category], "", "Получатели этой категории:"]
+    destinations = await _category_destinations(category)
+    lines = [LOG_CATEGORIES[category], "", "Получатели:"]
     lines += (
-        [
-            f"• {chat_id}" + (f" · тема {thread_id}" if thread_id is not None else " · общий чат")
-            for chat_id, thread_id in destinations
-        ]
+        [f"• {_destination_label(destination)}" for destination in destinations]
         if destinations
         else ["• пока не добавлены"]
     )
@@ -307,14 +303,13 @@ async def logs_category(c: CallbackQuery, category_override: str | None = None):
     rows += [
         [
             (
-                f"➖ Удалить {chat_id}" + (f" · тема {thread_id}" if thread_id is not None else ""),
+                f"➖ Удалить {_destination_label((chat_id, thread_id))}",
                 f"logs:remove:{category}:{chat_id}:{thread_id or 0}",
             )
         ]
         for chat_id, thread_id in destinations
     ]
-    rows += [[("⬅️ К списку логов", "logs:menu")]]
-    await edit(c, "\n".join(lines), kb(rows))
+    await edit(c, "\n".join(lines), kb(rows), screen=f"logs:category:{category}")
 
 
 @router.callback_query(F.data.startswith("logs:add:"))
@@ -354,7 +349,9 @@ async def logs_add_save(m: Message, state: FSMContext):
             "Неверный формат. Отправьте ID чата или пару ID_чата:ID_темы, например -1004351902275:108.",
         )
         return
-    chat_id, thread_id = parsed[0]
+    destination = parsed[0]
+    chat_id, thread_id = destination
+    target = _destination_label(destination)
     await delete_msg(m)
     try:
         kwargs = {"message_thread_id": thread_id} if thread_id is not None else {}
@@ -362,12 +359,14 @@ async def logs_add_save(m: Message, state: FSMContext):
             chat_id, "✅ Проверка связи: этот получатель добавлен для логов AiGoPushTg.", **kwargs
         )
     except Exception as exc:
-        target = f"{chat_id}:{thread_id}" if thread_id is not None else str(chat_id)
         await finish_prompt(
             m,
             state,
-            f"Не удалось отправить тестовое сообщение получателю {target}. Проверьте ID, ID темы и права бота.\nОшибка: {type(exc).__name__}: {str(exc)[:300]}",
-            kb([[("↩️ К категории", f"logs:category:{category}")], [("🧾 Все логи", "logs:menu")]]),
+            f"❌ Получатель не добавлен\n\n"
+            f"Не удалось отправить тестовое сообщение в {target}. "
+            f"Проверьте ID чата, ID темы и права бота.\n"
+            f"Ошибка: {type(exc).__name__}: {str(exc)[:300]}",
+            kb([[("🧾 Все логи", "logs:menu")]]),
         )
         return
     async with SessionFactory() as db:
@@ -376,8 +375,8 @@ async def logs_add_save(m: Message, state: FSMContext):
         destinations = log_destinations_from_value(setting.value if setting else "")
         if category == "main" and setting is None and cfg.log_chat_id:
             destinations = [(cfg.log_chat_id, None)]
-        if (chat_id, thread_id) not in destinations:
-            destinations.append((chat_id, thread_id))
+        if destination not in destinations:
+            destinations.append(destination)
         value = ",".join(
             f"{target_chat}:{target_thread}" if target_thread is not None else str(target_chat)
             for target_chat, target_thread in destinations
@@ -387,32 +386,63 @@ async def logs_add_save(m: Message, state: FSMContext):
         else:
             db.add(AppSetting(key=key, value=value))
         await db.commit()
-    target = f"{chat_id} · тема {thread_id}" if thread_id is not None else str(chat_id)
     await finish_prompt(
         m,
         state,
-        f"✅ Получатель {target} добавлен в категорию «{LOG_CATEGORIES[category]}».",
-        kb([[("↩️ К категории", f"logs:category:{category}")], [("🧾 Все логи", "logs:menu")]]),
+        f"✅ Получатель добавлен\n\n{target} — категория «{LOG_CATEGORIES[category]}».",
+        kb([[("🧾 Все логи", "logs:menu")]]),
     )
+
+
+def _parse_destination(parts: list[str]) -> tuple[str, tuple[int, int | None]] | None:
+    if len(parts) != 5:
+        return None
+    category, chat_raw, thread_raw = parts[2], parts[3], parts[4]
+    if category not in LOG_CATEGORIES:
+        return None
+    try:
+        return category, (int(chat_raw), int(thread_raw) or None)
+    except ValueError:
+        return None
 
 
 @router.callback_query(F.data.startswith("logs:remove:"))
 async def logs_remove(c: CallbackQuery):
     if not await check_cb(c):
         return
-    parts = c.data.split(":")
-    if len(parts) != 5:
-        await c.answer("Некорректная команда.", show_alert=True)
-        return
-    _, _, category, chat_raw, thread_raw = parts
-    if category not in LOG_CATEGORIES:
-        await c.answer("Неизвестная категория.", show_alert=True)
-        return
-    try:
-        destination = (int(chat_raw), int(thread_raw) or None)
-    except ValueError:
+    parsed = _parse_destination(c.data.split(":"))
+    if parsed is None:
         await c.answer("Некорректный получатель.", show_alert=True)
         return
+    category, destination = parsed
+    await edit(
+        c,
+        f"🗑 Удалить получателя?\n\n"
+        f"{LOG_CATEGORIES[category]}\n{_destination_label(destination)}\n\n"
+        "Логи этой категории перестанут приходить в этот чат.",
+        kb(
+            [
+                [
+                    (
+                        "✅ Да, удалить",
+                        f"logs:removeconfirm:{category}:{destination[0]}:{destination[1] or 0}",
+                    )
+                ],
+            ]
+        ),
+        cancel_to=f"logs:category:{category}",
+    )
+
+
+@router.callback_query(F.data.startswith("logs:removeconfirm:"))
+async def logs_remove_confirm(c: CallbackQuery):
+    if not await check_cb(c):
+        return
+    parsed = _parse_destination(c.data.split(":"))
+    if parsed is None:
+        await c.answer("Некорректный получатель.", show_alert=True)
+        return
+    category, destination = parsed
     async with SessionFactory() as db:
         key = f"log_chat_ids_{category}"
         setting = await db.get(AppSetting, key)
@@ -427,4 +457,4 @@ async def logs_remove(c: CallbackQuery):
         else:
             db.add(AppSetting(key=key, value=value))
         await db.commit()
-    await logs_category(c)
+    await logs_category(c, category)

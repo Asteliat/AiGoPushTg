@@ -26,7 +26,7 @@ async def acc_view(c: CallbackQuery, account_id: int | None = None):
     except LookupError:
         await c.answer("Аккаунт не найден", show_alert=True)
         return
-    await edit(c, text, keyboard)
+    await edit(c, text, keyboard, screen=f"acc:view:{aid}")
 
 
 async def _account_card(account_id: int):
@@ -43,42 +43,41 @@ async def _account_card(account_id: int):
     username = f"@{account.username}" if account.username else "без username"
     ai_state = "включён" if account.ai_enabled else "выключен"
     reply_mode = "автоматически" if account.reply_mode == "automatic" else "вручную"
+    status = connection_label(account) if account.enabled else "⚪ выключен"
     text = (
-        f"👤 Аккаунты → {account.display_name} · #{account.id}\n"
-        f"{connection_label(account)} · {username}\n\n"
-        f"🧠 ИИ: {ai_state} · ✍️ отвечает {reply_mode}\n"
-        f"🤖 агент: {agent.name if agent else 'не назначен'}\n"
-        f"🎭 персона: {persona.name if persona else 'не назначена'}\n"
-        f"💬 чатов: {chats} · 📡 каналов: {channels}\n"
-        f"📚 обучение: {learning_label(account)}"
+        f"👤 #{account.id} · {account.display_name}\n"
+        f"{status} · {username}\n\n"
+        f"🧠 ИИ: {ai_state} · ответы: {reply_mode}\n"
+        f"🤖 Агент: {agent.name if agent else 'не назначен'}\n"
+        f"🎭 Персона: {persona.name if persona else 'не назначена'}\n"
+        f"💬 Активных чатов: {chats} · 📡 каналов: {channels}\n"
+        f"📚 Обучение: {learning_label(account)}"
     )
     rows = [
-        [
-            (("▶️ Продолжить" if account.manual_pause else "⏸ Пауза"), f"acc:pause:{account.id}"),
-            (
-                ("🟢 Включить" if not account.enabled else "⛔ Выключить"),
-                f"acc:toggle:{account.id}",
-            ),
-        ],
-        [("💬 Чаты", f"chat:account:{account.id}"), ("📡 Каналы", f"channel:account:{account.id}")],
         [
             ("🧠 ИИ и агент", f"acc:menu:ai:{account.id}"),
             ("📚 Обучение", f"acc:menu:learn:{account.id}"),
         ],
+        [("💬 Чаты", f"chat:account:{account.id}"), ("📡 Каналы", f"channel:account:{account.id}")],
         [
             ("🎯 Триггеры", f"trigger:account:{account.id}"),
-            ("✉️ Сообщение", f"acc:sendmessage:{account.id}"),
+            ("✉️ Написать", f"acc:sendmessage:{account.id}"),
         ],
-        [
-            ("🔗 Вступить", f"chat:joinlink:{account.id}"),
-            ("🪪 Профиль и прокси", f"acc:profile:{account.id}"),
-        ],
+        [("🔗 Вступить по ссылке", f"chat:joinlink:{account.id}")],
+        [("🪪 Профиль и прокси", f"acc:profile:{account.id}")],
     ]
-    navigation = []
-    if previous_id is not None:
-        navigation.append(("◀️", f"acc:view:{previous_id}"))
-    navigation.append(("📋 К аккаунтам", "acc:list"))
-    if next_id is not None:
-        navigation.append(("▶️", f"acc:view:{next_id}"))
-    rows.append(navigation)
+    if account.enabled:
+        rows.append(
+            [
+                ("▶️ Продолжить" if account.manual_pause else "⏸ Пауза", f"acc:pause:{account.id}"),
+                ("⛔ Выключить", f"acc:toggle:{account.id}"),
+            ]
+        )
+    else:
+        rows.append([("🟢 Включить аккаунт", f"acc:toggle:{account.id}")])
+    if previous_id is not None and next_id is not None:
+        switch = [(f"‹ Аккаунт #{previous_id}", f"acc:view:{previous_id}")]
+        if previous_id != next_id:
+            switch.append((f"Аккаунт #{next_id} ›", f"acc:view:{next_id}"))
+        rows.append(switch)
     return text, kb(rows)

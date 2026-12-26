@@ -58,14 +58,13 @@ def _channel_candidate_keyboard(aid: int, candidates: list[dict], offset: int = 
         rows.append([(f"📣 {title}{suffix}"[:60], f"channel:candidate:{aid}:{index}")])
     navigation = []
     if offset > 0:
-        navigation.append(("⬅️ Назад", f"channel:page:{aid}:{max(0, offset - 12)}"))
+        navigation.append(("‹ Предыдущая", f"channel:page:{aid}:{max(0, offset - 12)}"))
     if offset + 12 < len(candidates):
-        navigation.append(("➡️ Ещё результаты", f"channel:page:{aid}:{offset + 12}"))
+        navigation.append(("Следующая ›", f"channel:page:{aid}:{offset + 12}"))
     if navigation:
         rows.append(navigation)
     if any(item.get("verified") and item.get("link") for item in candidates):
         rows.append([("🔗 Показать ссылками", f"channel:links:{aid}")])
-    rows.append([("⬅️ Инструменты", "tool:menu"), ("🏠 Главное меню", "nav:home")])
     return kb(rows)
 
 
@@ -77,7 +76,7 @@ async def _channel_search_prompt(c: CallbackQuery, state: FSMContext, account_id
     await state.update_data(
         ui_chat_id=c.message.chat.id,
         ui_message_id=c.message.message_id,
-        return_callback="tool:menu",
+        return_callback="tool:channels",
         channel_search_account_id=account_ids[0],
         channel_search_account_ids=account_ids,
     )
@@ -85,7 +84,7 @@ async def _channel_search_prompt(c: CallbackQuery, state: FSMContext, account_id
     label = "всеми аккаунтами" if len(account_ids) > 1 else f"аккаунтом #{account_ids[0]}"
     await edit(
         c,
-        f"📣 Поиск Telegram-каналов · {label}\n\n"
+        f"📣 Поиск каналов · {label}\n\n"
         "Введите тему или несколько ключевых слов. Например: «технологии», "
         "«новости IT», «автомобили».\n\n"
         "Поиск соберёт кандидатов из Telegram и нескольких поисковых систем, "
@@ -114,7 +113,6 @@ async def tool_channels_accounts(c: CallbackQuery):
             kb(
                 [
                     [("👤 Аккаунты", "acc:list")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -124,10 +122,9 @@ async def tool_channels_accounts(c: CallbackQuery):
         [(f"👤 {account.display_name[:32]} · #{account.id}", f"tool:channels:account:{account.id}")]
         for account in accounts
     ]
-    rows.append([("⬅️ Инструменты", "tool:menu")])
     await edit(
         c,
-        "📣 Поиск Telegram-каналов\n\n"
+        "📣 Поиск каналов\n\n"
         "Можно искать всеми включёнными аккаунтами сразу или выбрать один. "
         "В результатах будут только публичные и доступные по приглашению каналы вещания — "
         "группы и супергруппы будут исключены.",
@@ -192,7 +189,6 @@ async def channel_search_query(m: Message, state: FSMContext):
             kb(
                 [
                     [("📣 Поиск каналов", "tool:channels")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -206,11 +202,10 @@ async def channel_search_query(m: Message, state: FSMContext):
         f"Telegram-поиск: {len(account_ids)} аккаунт(ов)\n"
         "1/3 · Ищу в Telegram и нескольких поисковых системах…\n"
         "2/3 · Объединяю результаты и проверяю тип ссылок через Telegram API.",
-        kb([[("⬅️ Инструменты", "tool:menu")]]),
+        kb([]),
     )
 
     try:
-
         raw_candidates = await collect_candidates(
             account_ids,
             query,
@@ -225,7 +220,7 @@ async def channel_search_query(m: Message, state: FSMContext):
             f"Аккаунтов в поиске: {len(account_ids)}\n"
             f"Кандидатов собрано: {len(raw_candidates)}\n"
             "Проверяю тип каждого канала непосредственно в Telegram. Группы и нерабочие ссылки отбрасываются.",
-            kb([[("⬅️ Инструменты", "tool:menu")]]),
+            kb([]),
         )
         candidates = await _channel_candidates_isolated(aid, raw_candidates, concurrency=4)
     except Exception as exc:
@@ -236,7 +231,7 @@ async def channel_search_query(m: Message, state: FSMContext):
             f"❌ Не удалось выполнить поиск или проверить результаты.\n\n"
             f"{type(exc).__name__}: {str(exc)[:220]}\n\n"
             "Проверьте подключение аккаунта и повторите поиск.",
-            kb([[("📣 Повторить поиск", retry)], [("⬅️ Инструменты", "tool:menu")]]),
+            kb([[("📣 Повторить поиск", retry)]]),
         )
         return
 
@@ -250,7 +245,7 @@ async def channel_search_query(m: Message, state: FSMContext):
             "Это не означает, что таких каналов нет: поисковики могут ограничивать выдачу, "
             "а Telegram не предоставляет полный каталог всех каналов. Попробуйте синонимы "
             "или более короткий запрос.",
-            kb([[("📣 Новый поиск", retry)], [("⬅️ Инструменты", "tool:menu")]]),
+            kb([[("📣 Новый поиск", retry)]]),
         )
         return
 
@@ -277,7 +272,11 @@ async def channel_search_query(m: Message, state: FSMContext):
             f"{index}. {str(item.get('title') or 'Канал')[:75]} · {subscribers} · {visibility}"
         )
     await edit_anchor(
-        m.bot, anchor, "\n".join(lines), _channel_candidate_keyboard(aid, candidates, 0)
+        m.bot,
+        anchor,
+        "\n".join(lines),
+        _channel_candidate_keyboard(aid, candidates, 0),
+        screen=f"channel:page:{aid}:0",
     )
 
 
@@ -328,14 +327,13 @@ async def channel_candidate_page(c: CallbackQuery):
             kb(
                 [
                     [("📣 Поиск каналов", f"tool:channels:account:{aid}")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
         return
     page = candidates[offset : offset + 12]
     lines = [
-        f"Найденные каналы · аккаунт #{aid}",
+        "🔎 Результаты · каналы",
         f"Показаны {offset + 1}–{min(offset + 12, len(candidates))} из {len(candidates)}",
         "",
         "Выберите канал для проверки.",
@@ -358,15 +356,19 @@ async def channel_results_back(c: CallbackQuery):
             kb(
                 [
                     [("📣 Поиск каналов", f"tool:channels:account:{aid}")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
         return
-    lines = [f"Найденные каналы · аккаунт #{aid}", "", "Выберите канал для проверки."]
+    lines = ["🔎 Результаты · каналы", "", "Выберите канал для проверки."]
     for index, item in enumerate(candidates[:12], 1):
         lines.append(f"{index}. {str(item.get('title') or item.get('link') or 'Канал')[:70]}")
-    await edit(c, "\n".join(lines), _channel_candidate_keyboard(aid, candidates, 0))
+    await edit(
+        c,
+        "\n".join(lines),
+        _channel_candidate_keyboard(aid, candidates, 0),
+        screen=f"channel:page:{aid}:0",
+    )
 
 
 @router.callback_query(F.data.startswith("channel:candidate:"))
@@ -386,7 +388,6 @@ async def channel_candidate_preview(c: CallbackQuery):
             kb(
                 [
                     [("🔎 Новый поиск", f"tool:channels:account:{aid}")],
-                    [("⬅️ Инструменты", "tool:menu")],
                 ]
             ),
         )
@@ -426,12 +427,7 @@ async def channel_candidate_preview(c: CallbackQuery):
         await edit(
             c,
             f"Не удалось проверить ссылку:\n{str(exc)[:220]}",
-            kb(
-                [
-                    [("⬅️ К результатам", f"channel:results:{aid}")],
-                    [("⬅️ Инструменты", "tool:menu")],
-                ]
-            ),
+            kb([]),
         )
         return
     CHANNEL_PENDING_JOIN[(c.from_user.id, aid)] = {
@@ -455,8 +451,6 @@ async def channel_candidate_preview(c: CallbackQuery):
         kb(
             [
                 [("✅ Подтвердить подписку", f"channel:joinconfirm:{aid}")],
-                [("⬅️ К результатам", f"channel:results:{aid}")],
-                [("⬅️ Инструменты", "tool:menu")],
             ]
         ),
     )
@@ -502,7 +496,7 @@ async def channel_join_confirm(c: CallbackQuery):
                     await edit(
                         c,
                         f"⏳ Telegram временно ограничил вступления. Жду {seconds} сек., затем повторю подписку на канал «{pending['title']}»…",
-                        kb([[("⬅️ К результатам", f"channel:results:{aid}")]]),
+                        kb([]),
                     )
 
                 await perform_join_request(
@@ -514,7 +508,7 @@ async def channel_join_confirm(c: CallbackQuery):
                     await edit(
                         c,
                         f"⏳ Telegram временно ограничил вступления. Жду {seconds} сек., затем повторю подписку на канал «{pending['title']}»…",
-                        kb([[("⬅️ К результатам", f"channel:results:{aid}")]]),
+                        kb([]),
                     )
 
                 joined = await perform_join_request(
@@ -563,7 +557,6 @@ async def channel_join_confirm(c: CallbackQuery):
                 kb(
                     [
                         [("📣 Другой канал", f"tool:channels:account:{aid}")],
-                        [("⬅️ К результатам", f"channel:results:{aid}")],
                     ]
                 ),
             )
@@ -575,7 +568,6 @@ async def channel_join_confirm(c: CallbackQuery):
                 kb(
                     [
                         [("📣 Проверить другой канал", f"tool:channels:account:{aid}")],
-                        [("⬅️ Инструменты", "tool:menu")],
                     ]
                 ),
             )
@@ -598,12 +590,7 @@ async def channel_join_confirm(c: CallbackQuery):
                 await edit(
                     c,
                     f"Аккаунт уже подписан, но не удалось обновить список каналов: {type(nested).__name__}.",
-                    kb(
-                        [
-                            [("⬅️ К результатам", f"channel:results:{aid}")],
-                            [("⬅️ Инструменты", "tool:menu")],
-                        ]
-                    ),
+                    kb([]),
                 )
                 return
         else:
@@ -613,7 +600,6 @@ async def channel_join_confirm(c: CallbackQuery):
                 kb(
                     [
                         [("📣 Другой канал", f"tool:channels:account:{aid}")],
-                        [("⬅️ К результатам", f"channel:results:{aid}")],
                     ]
                 ),
             )
@@ -641,7 +627,6 @@ async def channel_join_confirm(c: CallbackQuery):
             [
                 [("📡 Открыть каналы аккаунта", f"channel:account:{aid}")],
                 [("👤 К аккаунту", f"acc:view:{aid}")],
-                [("🏠 Главное меню", "nav:home")],
             ]
         ),
     )

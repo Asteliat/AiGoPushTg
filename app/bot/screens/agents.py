@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from app.bot.core import CANCEL
 from app.bot.core import Flow
-from app.bot.core import back_home
 from app.bot.core import check_cb
 from app.bot.core import check_msg
 from app.bot.core import delete_msg
@@ -14,6 +13,7 @@ from app.bot.core import kb
 from app.bot.core import private
 from app.bot.core import prompt_message
 from app.bot.core import router
+from app.bot.core import reply_screen
 from app.bot.navigation import cancel_return_for
 from app.services.ai_responses import global_ai_enabled
 from app.services.secrets import encrypt_secret, encryption_available, read_api_key
@@ -23,6 +23,13 @@ from app.storage.models import Account
 from app.storage.models import AppSetting
 from aiogram import F
 from sqlalchemy import select
+
+AGENT_EDIT_LABELS = {
+    "url": "Адрес API",
+    "model": "Модель",
+    "key": "API-ключ",
+    "timeout": "Тайм-аут",
+}
 
 
 @router.message(F.text == "🤖 ИИ-агенты")
@@ -49,31 +56,27 @@ def _agents_keyboard(agents, global_on: bool, enabled_count: int, total_accounts
     buttons = [
         [
             (
-                f"{'⭐ ' if agent.is_default else ''}{'🟢' if agent.enabled else '⚪'} {agent.name}",
+                f"{'⭐ ' if agent.is_default else ''}{'🟢' if agent.enabled else '⚪'} {agent.name[:35]}",
                 f"agent:view:{agent.id}",
             )
         ]
         for agent in agents
     ]
-    buttons += [
-        [
-            (
-                "⛔ Выключить общий ИИ" if global_on else "✅ Включить общий ИИ",
-                "agent:global",
-            )
-        ],
-        [
-            (
-                "⛔ Выключить ИИ у аккаунтов"
-                if all_accounts_ai
-                else "✅ Включить ИИ у аккаунтов",
-                "agent:accounts_toggle",
-            )
-        ],
-        [("🔀 Назначить агента всем", "agent:assignall")],
-        [("➕ Добавить агента", "agent:add")],
-        [("⬅️ Главное меню", "nav:home")],
-    ]
+    buttons.append([("➕ Добавить агента", "agent:add")])
+    buttons.append(
+        [("🌐 Выключить общий ИИ" if global_on else "🌐 Включить общий ИИ", "agent:global")]
+    )
+    if total_accounts:
+        buttons.append(
+            [
+                (
+                    "👥 Выключить ИИ у всех" if all_accounts_ai else "👥 Включить ИИ у всех",
+                    "agent:accounts_toggle",
+                )
+            ]
+        )
+        if any(agent.enabled for agent in agents):
+            buttons.append([("🔀 Назначить агента всем", "agent:assignall")])
     return kb(buttons)
 
 
@@ -81,16 +84,16 @@ def _agents_text(global_on: bool, enabled_count: int, total_accounts: int) -> st
     return (
         "🤖 ИИ-агенты\n\n"
         f"Общий ИИ: {'включён' if global_on else 'выключен'}\n"
-        f"Свой ИИ у аккаунтов: {enabled_count} из {total_accounts}\n"
-        "Нажмите агента, чтобы открыть настройки."
+        f"ИИ у аккаунтов: {enabled_count} из {total_accounts}\n"
+        "\nОткройте агента, чтобы настроить модель и ответы. Общий ИИ нужен всем аккаунтам, у каждого есть и свой переключатель."
     )
 
 
 async def agents_screen(m):
     agents, global_on, enabled_count, total_accounts = await _agents_overview()
-    await m.answer(
-        _agents_text(global_on, enabled_count, total_accounts),
-        reply_markup=_agents_keyboard(agents, global_on, enabled_count, total_accounts),
+    keyboard = _agents_keyboard(agents, global_on, enabled_count, total_accounts)
+    await reply_screen(
+        m, "agent:menu", _agents_text(global_on, enabled_count, total_accounts), keyboard
     )
 
 
@@ -103,6 +106,7 @@ async def agents_cb(c):
         c,
         _agents_text(global_on, enabled_count, total_accounts),
         _agents_keyboard(agents, global_on, enabled_count, total_accounts),
+        screen="agent:menu",
     )
 
 
@@ -112,7 +116,34 @@ async def accounts_ai_toggle(c):
         return
     async with SessionFactory() as db:
         accounts = list((await db.scalars(select(Account))).all())
-        enable = not bool(accounts) or not all(a.ai_enabled for a in accounts)
+    enable = not bool(accounts) or not all(a.ai_enabled for a in accounts)
+    enabled_count = sum(1 for account in accounts if account.ai_enabled)
+    action = "включить" if enable else "выключить"
+    await edit(
+        c,
+        f"⚠️ ИИ у аккаунтов\n\n"
+        f"Сейчас: {enabled_count} из {len(accounts)}.\n"
+        f"{action.capitalize()} ИИ у всех аккаунтов? Переключатель изменится сразу у всех.",
+        kb(
+            [
+                [(f"✅ Да, {action} у всех", f"agent:accounts_toggle_confirm:{int(enable)}")],
+            ]
+        ),
+        cancel_to="agent:menu",
+    )
+
+
+@router.callback_query(F.data.startswith("agent:accounts_toggle_confirm"))
+async def accounts_ai_toggle_confirm(c):
+    if not await check_cb(c):
+        return
+    target = c.data.rsplit(":", 1)[-1]
+    if target not in {"0", "1"}:
+        await accounts_ai_toggle(c)
+        return
+    enable = target == "1"
+    async with SessionFactory() as db:
+        accounts = list((await db.scalars(select(Account))).all())
         for account in accounts:
             account.ai_enabled = enable
         await db.commit()
@@ -124,11 +155,37 @@ async def global_toggle(c):
     if not await check_cb(c):
         return
     async with SessionFactory() as db:
+        on = await global_ai_enabled(db)
+        total_accounts = len((await db.scalars(select(Account))).all())
+    action = "выключить" if on else "включить"
+    await edit(
+        c,
+        f"⚠️ Общий ИИ\n\n"
+        f"Сейчас: {'включён' if on else 'выключен'}.\n"
+        f"{action.capitalize()} общий ИИ? Он влияет на все аккаунты ({total_accounts}).",
+        kb(
+            [
+                [(f"✅ Да, {action} общий ИИ", f"agent:globalconfirm:{int(not on)}")],
+            ]
+        ),
+        cancel_to="agent:menu",
+    )
+
+
+@router.callback_query(F.data.startswith("agent:globalconfirm"))
+async def global_toggle_confirm(c):
+    if not await check_cb(c):
+        return
+    target = c.data.rsplit(":", 1)[-1]
+    if target not in {"0", "1"}:
+        await global_toggle(c)
+        return
+    async with SessionFactory() as db:
         s = await db.get(AppSetting, "ai_global_enabled")
         if not s:
             s = AppSetting(key="ai_global_enabled", value="false")
             db.add(s)
-        s.value = "false" if s.value.lower() == "true" else "true"
+        s.value = "true" if target == "1" else "false"
         await db.commit()
     await agents_cb(c)
 
@@ -144,7 +201,7 @@ async def agent_add(c, state):
         return_callback=cancel_return_for(c.data),
     )
     await state.set_state(Flow.agent_name)
-    await edit(c, "Введите название агента, например Groq или OpenAI.", CANCEL)
+    await edit(c, "➕ Новый агент\n\nВведите название агента, например Groq или OpenAI.", CANCEL)
 
 
 @router.message(Flow.agent_name)
@@ -162,7 +219,7 @@ async def agent_name(m, state):
     await delete_msg(m)
     await state.update_data(name=name)
     await state.set_state(Flow.agent_url)
-    await prompt_message(m, state, "Введите Base URL API, например https://api.openai.com/v1")
+    await prompt_message(m, state, "Введите адрес API, например https://api.openai.com/v1")
 
 
 @router.message(Flow.agent_url)
@@ -171,7 +228,7 @@ async def agent_url(m, state):
         return
     v = (m.text or "").strip().rstrip("/")
     if not v.startswith("https://") and not (v.startswith("http://") and "localhost" in v):
-        await prompt_message(m, state, "Нужен HTTPS URL (HTTP только localhost).")
+        await prompt_message(m, state, "Нужен адрес с HTTPS (HTTP — только для localhost).")
         return
     await delete_msg(m)
     await state.update_data(url=v)
@@ -232,8 +289,8 @@ async def agent_timeout(m, state):
     await finish_prompt(
         m,
         state,
-        f"Агент «{a.name}» сохранён.",
-        kb([[("🤖 К ИИ-агентам", "agent:menu")], [("🏠 Главное меню", "nav:home")]]),
+        f"✅ Агент сохранён\n\n«{a.name}» добавлен в список.",
+        kb([[("🤖 Открыть агента", f"agent:view:{a.id}")]]),
     )
 
 
@@ -245,12 +302,38 @@ async def assign_all_menu(c):
         aa = list((await db.scalars(select(AIAgent).where(AIAgent.enabled.is_(True)))).all())
     await edit(
         c,
-        "Выберите агент для всех аккаунтов:",
-        kb([[(a.name, f"agent:assignall:{a.id}")] for a in aa] + [[("⬅️ Назад", "agent:menu")]]),
+        "🔀 Назначить агента всем\n\n"
+        + ("Выберите агента — его получат все аккаунты." if aa else "Включённых агентов нет."),
+        kb([[(a.name, f"agent:assignall:{a.id}")] for a in aa]),
     )
 
 
 @router.callback_query(F.data.startswith("agent:assignall:"))
+async def assign_all_confirm(c):
+    if not await check_cb(c):
+        return
+    aid = int(c.data.split(":")[2])
+    async with SessionFactory() as db:
+        agent = await db.get(AIAgent, aid)
+        total_accounts = len((await db.scalars(select(Account))).all())
+    if not agent or not agent.enabled:
+        await c.answer("Агент не найден или выключен", show_alert=True)
+        return
+    await edit(
+        c,
+        f"⚠️ Назначить агента всем\n\n"
+        f"«{agent.name}» получат все аккаунты ({total_accounts}). "
+        "Агент также станет выбранным по умолчанию. Настройки ИИ аккаунтов сохранятся.",
+        kb(
+            [
+                [("✅ Да, назначить всем", f"agent:assignallconfirm:{aid}")],
+            ]
+        ),
+        cancel_to="agent:assignall",
+    )
+
+
+@router.callback_query(F.data.startswith("agent:assignallconfirm:"))
 async def assign_all(c):
     if not await check_cb(c):
         return
@@ -265,11 +348,8 @@ async def assign_all(c):
         for other in (await db.scalars(select(AIAgent))).all():
             other.is_default = other.id == aid
         await db.commit()
-    await edit(
-        c,
-        f"«{a.name}» назначен всем аккаунтам. Локальные переключатели ИИ не менялись.",
-        back_home(),
-    )
+    await c.answer("Агент назначен всем аккаунтам.")
+    await agents_cb(c)
 
 
 @router.callback_query(F.data.startswith("agent:view:"))
@@ -288,25 +368,41 @@ async def agent_view(c, agent_id: int | None = None):
     storage_note = (
         ""
         if encryption_available()
-        else "\n⚠️ PROXY_ENCRYPTION_KEY не задан: API-ключ хранится в открытом виде."
+        else "\n⚠️ Ключ шифрования не задан: API-ключ хранится в открытом виде."
     )
-    txt = f"🤖 {a.name}\nСтатус: {'включён' if a.enabled else 'выключен'}\nПо умолчанию: {'да' if a.is_default else 'нет'}\nBase URL: {a.base_url}\nМодель: {a.model}\nAPI-ключ: {masked}\nТайм-аут: {a.timeout_seconds} сек.\nАккаунты: {', '.join('#' + str(x.id) for x in assigned) or 'нет'}{storage_note}"
+    txt = (
+        f"🤖 {a.name}\n\n"
+        f"Статус: {'включён' if a.enabled else 'выключен'}\n"
+        f"По умолчанию: {'да' if a.is_default else 'нет'}\n"
+        f"Адрес API: {a.base_url}\n"
+        f"Модель: {a.model}\n"
+        f"API-ключ: {masked}\n"
+        f"Тайм-аут: {a.timeout_seconds} сек.\n"
+        f"Аккаунты: {', '.join('#' + str(x.id) for x in assigned) or 'нет'}"
+        f"{storage_note}"
+    )
     buttons = [
         [(("⏸ Отключить агента" if a.enabled else "▶️ Включить агента"), f"agent:toggle:{aid}")],
-        [("⭐ По умолчанию", f"agent:default:{aid}")],
     ]
     if a.is_default:
         buttons.append([("✖️ Убрать статус по умолчанию", f"agent:unsetdefault:{aid}")])
+    else:
+        buttons.append([("⭐ Сделать агентом по умолчанию", f"agent:default:{aid}")])
     buttons.extend(
         [
             [("🎚 Вероятности и паузы", f"agent:runtime:menu:{aid}")],
-            [("✏️ Base URL", f"agent:edit:url:{aid}"), ("✏️ Модель", f"agent:edit:model:{aid}")],
-            [("🔑 API-ключ", f"agent:edit:key:{aid}"), ("⏱ Тайм-аут", f"agent:edit:timeout:{aid}")],
+            [
+                ("✏️ Адрес API", f"agent:edit:url:{aid}"),
+                ("✏️ Модель", f"agent:edit:model:{aid}"),
+            ],
+            [
+                ("🔑 API-ключ", f"agent:edit:key:{aid}"),
+                ("⏱ Тайм-аут", f"agent:edit:timeout:{aid}"),
+            ],
             [("🗑 Удалить агента", f"agent:delete:{aid}")],
-            [("⬅️ К ИИ-агентам", "agent:menu")],
         ]
     )
-    await edit(c, txt, kb(buttons))
+    await edit(c, txt, kb(buttons), screen=f"agent:view:{aid}")
 
 
 @router.callback_query(F.data.startswith("agent:toggle:"))
@@ -364,6 +460,7 @@ async def agent_edit_start(c, state):
     if not await check_cb(c):
         return
     _, _, field, aid = c.data.split(":")
+    label = AGENT_EDIT_LABELS.get(field, "Значение")
     await state.clear()
     await state.update_data(
         edit_field=field,
@@ -373,13 +470,10 @@ async def agent_edit_start(c, state):
         return_callback=cancel_return_for(c.data),
     )
     await state.set_state(Flow.agent_edit)
-    await edit(
-        c,
-        "Введите новое значение для "
-        + field
-        + ". Для ключа сообщение будет удалено по возможности.",
-        CANCEL,
-    )
+    text = f"✏️ {label}\n\nОтправьте новое значение."
+    if field == "key":
+        text += " Сообщение будет удалено по возможности."
+    await edit(c, text, CANCEL)
 
 
 @router.message(Flow.agent_edit)
@@ -397,7 +491,7 @@ async def agent_edit_save(m, state):
     elif field == "url":
         v = v.rstrip("/")
         if not v.startswith("https://") and not (v.startswith("http://") and "localhost" in v):
-            await prompt_message(m, state, "Нужен HTTPS URL.")
+            await prompt_message(m, state, "Нужен адрес с HTTPS (HTTP — только для localhost).")
             return
     elif field == "model":
         if not v or len(v) > 160:
@@ -420,15 +514,41 @@ async def agent_edit_save(m, state):
             v = encrypt_secret(v)
         setattr(a, attr, v)
         await db.commit()
+    label = AGENT_EDIT_LABELS.get(field, "Значение")
     await finish_prompt(
         m,
         state,
-        "Настройки сохранены.",
-        kb([[("🤖 К ИИ-агентам", "agent:menu")], [("🏠 Главное меню", "nav:home")]]),
+        f"✅ Настройка сохранена\n\n{label} — записано новое значение.",
+        kb([]),
     )
 
 
 @router.callback_query(F.data.startswith("agent:delete:"))
+async def agent_delete_confirm(c):
+    if not await check_cb(c):
+        return
+    aid = int(c.data.split(":")[2])
+    async with SessionFactory() as db:
+        a = await db.get(AIAgent, aid)
+        if not a:
+            await c.answer("Агент не найден", show_alert=True)
+            return
+        assigned = len((await db.scalars(select(Account).where(Account.ai_agent_id == aid))).all())
+    await edit(
+        c,
+        f"🗑 Удалить агента?\n\n"
+        f"«{a.name}» будет удалён. Аккаунты ({assigned}) останутся без агента, "
+        "их ИИ выключится.",
+        kb(
+            [
+                [("✅ Да, удалить", f"agent:deleteconfirm:{aid}")],
+            ]
+        ),
+        cancel_to=f"agent:view:{aid}",
+    )
+
+
+@router.callback_query(F.data.startswith("agent:deleteconfirm:"))
 async def agent_delete(c):
     if not await check_cb(c):
         return
@@ -451,4 +571,5 @@ async def agent_delete(c):
             if replacement:
                 replacement.is_default = True
         await db.commit()
+    await c.answer("Агент удалён.")
     await agents_cb(c)

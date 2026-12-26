@@ -12,6 +12,7 @@ from app.bot.core import edit
 from app.bot.core import finish_prompt
 from app.bot.core import isolated_telegram_client
 from app.bot.core import kb
+from app.bot.core import page_buttons
 from app.bot.core import private
 from app.bot.core import prompt_message
 from app.bot.core import router
@@ -23,7 +24,7 @@ from app.services.channels import effective_channel_reply_mode
 from app.services.channels import encode_channel_comment_policy_action
 from app.services.channels import resolve_channel_comment_policy
 from app.storage.db import SessionFactory
-from app.storage.models import Account
+from app.storage.models import Account, AIAgent
 from app.storage.models import ChannelAnalysis
 from app.storage.models import ChannelBinding
 from aiogram import F
@@ -43,7 +44,7 @@ CHANNEL_FIELD_HINTS = {
 
 CHANNEL_SETTING_FIELDS = {
     "post_instructions": (
-        "⚙️ Постов",
+        "📝 Правила для постов",
         "channel_post_instructions",
         "post_instructions_override",
         "text",
@@ -61,13 +62,13 @@ CHANNEL_SETTING_FIELDS = {
         "min_comments",
     ),
     "comments_instructions": (
-        "⚙️ Комментариев",
+        "💬 Правила для обсуждений",
         "channel_comments_instructions",
         "comments_instructions_override",
         "text",
     ),
     "restrictions_instructions": (
-        "⚙️ Ограничений",
+        "🚫 Ограничения",
         "channel_restrictions_instructions",
         "restrictions_instructions_override",
         "text",
@@ -113,13 +114,13 @@ async def channels_legacy_redirect(c):
     async with SessionFactory() as db:
         accounts = list((await db.scalars(select(Account).order_by(Account.id))).all())
     rows = [[(f"👤 {a.display_name[:28]}", f"channel:account:{a.id}")] for a in accounts]
-    rows.append([("⬅️ К аккаунтам", "acc:list")])
+    rows.append([("👤 Все аккаунты", "acc:list")])
     await edit(
         c, "Управление каналами теперь находится в карточке соответствующего аккаунта.", kb(rows)
     )
 
 
-async def channel_account_screen(c, aid):
+async def channel_account_screen(c, aid, page=0):
     async with SessionFactory() as db:
         account = await db.get(Account, aid)
         bindings = list(
@@ -134,34 +135,43 @@ async def channel_account_screen(c, aid):
     if not account:
         await c.answer("Аккаунт не найден.", show_alert=True)
         return
+    pages = max(1, (len(bindings) + 19) // 20)
+    page = max(0, min(page, pages - 1))
     rows = [
         [
             (
-                f"{'🟢' if b.reply_enabled else '🔴'} {b.title[:42]}",
+                f"{'🟢' if b.reply_enabled else '⚪'} {b.title[:38]}",
                 f"channel:open:{aid}:{b.channel_id}",
             )
         ]
-        for b in bindings[:70]
+        for b in bindings[page * 20 : (page + 1) * 20]
     ]
+    rows.extend(page_buttons(f"channel:account:{aid}", page, pages))
     rows += [
-        [("↻ Загрузить / обновить каналы", f"channel:sync:{aid}")],
-        [("⚙️ Глобальные настройки каналов", f"channel:gsettings:{aid}")],
+        [("↻ Обновить каналы" if bindings else "↻ Загрузить каналы", f"channel:sync:{aid}:{page}")],
+        [("⚙️ Настройки всех каналов", f"channel:gsettings:{aid}")],
         [("🧾 История анализа", f"channel:history:{aid}")],
-        [("⬅️ К аккаунту", f"acc:view:{aid}")],
     ]
     summary = (
-        "Каналов пока нет. Нажмите «Загрузить / обновить каналы»."
-        if not bindings
-        else "🟢 — ответы в комментариях включены · 🔴 — выключены.\nНажмите на канал, чтобы открыть его карточку. Нажатие не меняет его состояние."
+        f"Каналов: {len(bindings)} · страница {page + 1} из {pages}\n"
+        "Откройте канал, чтобы изменить настройки.\n🟢 Комментарии включены · ⚪ Выключены"
+        if bindings
+        else "Нажмите «Загрузить каналы», чтобы получить подписки из Telegram."
     )
-    await edit(c, f"📡 Каналы · аккаунт #{aid} · {account.display_name}\n\n{summary}", kb(rows))
+    await edit(
+        c,
+        f"📡 Каналы · {account.display_name}\n\n{summary}",
+        kb(rows),
+        screen=f"channel:account:{aid}:{page}",
+    )
 
 
 @router.callback_query(F.data.startswith("channel:account:"))
 async def channel_account(c):
     if not await check_cb(c):
         return
-    await channel_account_screen(c, int(c.data.split(":")[2]))
+    parts = c.data.split(":")
+    await channel_account_screen(c, int(parts[2]), int(parts[3]) if len(parts) > 3 else 0)
 
 
 @router.callback_query(F.data.startswith("channel:sync:"))
@@ -217,7 +227,8 @@ async def channel_sync(c):
                 )
                 added += 1
         await db.commit()
-    await channel_account_screen(c, aid)
+    parts = c.data.split(":")
+    await channel_account_screen(c, aid, int(parts[3]) if len(parts) > 3 else 0)
     await c.message.answer(f"✅ Загружено каналов: {len(dialogs)} · новых добавлено: {added}")
 
 
@@ -236,28 +247,24 @@ async def channel_open(c, *, answer_callback=True):
     if not binding:
         await c.answer("Канал не найден. Обновите список каналов.", show_alert=True)
         return
-    state = (
-        "🟢 Отвечать в комментариях включено"
-        if binding.reply_enabled
-        else "🔴 Отвечать в комментариях выключено"
-    )
+    status = "🟢 включены" if binding.reply_enabled else "⚪ выключены"
     await edit(
         c,
-        f"📡 {binding.title}\nАккаунт: #{aid}\n\n{state}\n\nИИ анализирует публикацию и комментарии как контекст аудитории. Вероятность определяет, будет ли подготовлен комментарий к исходному посту; при 100% ИИ готовит его для каждой публикации, если ответ не запрещён ограничениями. На отдельные комментарии пользователей канал-автоматизация не отвечает.",
+        f"📡 {binding.title}\n\nАккаунт #{aid} · комментарии {status}\n\n"
+        "Здесь можно включить комментарии к новым постам. Режим публикации, "
+        "вероятность ответа и диалоги с читателями задаются в настройках канала.",
         kb(
             [
                 [
                     (
-                        "Выключить ответы" if binding.reply_enabled else "Включить ответы",
+                        "Выключить комментарии"
+                        if binding.reply_enabled
+                        else "Включить комментарии",
                         f"channel:reply:{binding.id}",
                     )
                 ],
-                [("⚙️ Настроить", f"channel:csettings:{binding.id}")],
-                [("🧾 История анализа", f"channel:history:{aid}")],
-                [
-                    ("⬅️ К каналам аккаунта", f"channel:account:{aid}"),
-                    ("🏠 Главное меню", "nav:home"),
-                ],
+                [("⚙️ Настройки канала", f"channel:csettings:{binding.id}")],
+                [("🧾 История всех каналов", f"channel:history:{aid}")],
             ]
         ),
         answer_callback=answer_callback,
@@ -285,6 +292,7 @@ async def channel_reply_toggle(c):
                 await c.message.answer("⚠️ Канал не найден. Обновите список каналов.")
             return
 
+        destination = f"channel:open:{binding.account_id}:{binding.channel_id}"
         new_state = not binding.reply_enabled
         binding.reply_enabled = new_state
         binding.enabled = new_state
@@ -299,7 +307,7 @@ async def channel_reply_toggle(c):
             return
 
     # Render from the committed database state without answering the callback twice.
-    await channel_open(c, answer_callback=False)
+    await channel_open(c.model_copy(update={"data": destination}), answer_callback=False)
 
 
 async def channel_settings_screen(c, scope, object_id):
@@ -310,17 +318,20 @@ async def channel_settings_screen(c, scope, object_id):
         else:
             binding = await db.get(ChannelBinding, object_id)
             account = await db.get(Account, binding.account_id) if binding else None
+        agent = (
+            await db.get(AIAgent, account.ai_agent_id) if account and account.ai_agent_id else None
+        )
     if not account or (scope == "channel" and not binding):
         await c.answer("Настройки не найдены.", show_alert=True)
         return
-    title = "Глобальные настройки" if scope == "global" else f"Настройки канала · {binding.title}"
+    title = "Все каналы" if not binding else f"Канал · {binding.title}"
     lines = [
         f"⚙️ {title}",
-        (
-            "Канал переопределяет общие настройки аккаунта."
-            if scope == "channel"
-            else "Эти значения наследуют все каналы аккаунта."
-        ),
+        f"Аккаунт #{account.id} · {account.display_name}",
+        "",
+        "Изменения касаются только этого канала."
+        if binding
+        else "Для вероятности и паузы приоритет у канала, затем у агента. Здесь задаются значения аккаунта.",
         "",
     ]
     rows = []
@@ -330,15 +341,16 @@ async def channel_settings_screen(c, scope, object_id):
         if binding is not None
         else ("automatic" if account.channel_reply_mode == "automatic" else "manual")
     )
-    mode_label = "Автоматическая публикация" if mode == "automatic" else "Ручной режим · черновик"
-    mode_source = (
-        "собственная настройка"
-        if binding is not None and binding.reply_mode_override is not None
-        else "глобальная настройка"
-    )
-    lines.append(f"Режим публикации: {mode_label} ({mode_source})")
+    automatic = mode == "automatic"
+    mode_label = "автоматически" if automatic else "в черновики"
+    lines.append(f"Публикация: {mode_label}")
     rows.append(
-        [(f"🔄 Переключить режим публикации · {mode_label}", f"channel:mode:{prefix}:{object_id}")]
+        [
+            (
+                "🔄 Сохранять в черновики" if automatic else "🔄 Публиковать автоматически",
+                f"channel:mode:{prefix}:{object_id}",
+            )
+        ]
     )
 
     chat_replies_enabled = (
@@ -346,50 +358,29 @@ async def channel_settings_screen(c, scope, object_id):
         if binding is None
         else effective_channel_chat_replies_enabled(account, binding)
     )
-    chat_replies_source = (
-        "глобальная настройка аккаунта"
-        if binding is None or binding.chat_replies_enabled_override is None
-        else "индивидуальная настройка канала"
-    )
-    chat_replies_icon = "🟢" if chat_replies_enabled else "🔴"
-    chat_replies_label = "включены" if chat_replies_enabled else "выключены"
-    lines.append(
-        f"Ответы людям в комментариях: {chat_replies_icon} {chat_replies_label} ({chat_replies_source})"
-    )
-    rows.append(
-        [
-            (
-                f"Ответы людям в комментариях {chat_replies_icon}",
-                f"channel:chatreplies:info:{prefix}:{object_id}",
-            )
-        ]
-    )
-
-    policy_enabled, policy_action, policy_minimum, policy_wait = resolve_channel_comment_policy(
+    policy_enabled, _, policy_minimum, policy_wait = resolve_channel_comment_policy(
         account, binding
     )
-    policy_icon = "🟢" if policy_enabled else "🔴"
-    lines.append(
-        f"Условие по комментариям: {policy_icon} {'включено' if policy_enabled else 'выключено'} "
-        f"({policy_minimum} комментария · ожидание {format_duration(policy_wait)})"
-    )
-    rows.append(
+    if policy_enabled:
+        lines.append(
+            f"Ждать комментариев: {policy_minimum} · интервал {format_duration(policy_wait)}"
+        )
+    rows.extend(
         [
-            (
-                f"💬 Условие по комментариям {policy_icon}",
-                f"channel:commentpolicy:open:{prefix}:{object_id}",
-            )
-        ]
-    )
-    if binding is not None and binding.chat_replies_enabled_override is not None:
-        rows.append(
             [
                 (
-                    "↩️ Наследовать глобальную настройку ответов коммент",
-                    f"channel:chatreplies:inherit:{object_id}",
+                    f"💬 Диалоги с читателями · {'вкл' if chat_replies_enabled else 'выкл'}",
+                    f"channel:chatreplies:info:{prefix}:{object_id}",
                 )
-            ]
-        )
+            ],
+            [
+                (
+                    f"⏱ Ожидание комментариев · {'вкл' if policy_enabled else 'выкл'}",
+                    f"channel:commentpolicy:open:{prefix}:{object_id}",
+                )
+            ],
+        ]
+    )
 
     for field in (
         "post_instructions",
@@ -398,8 +389,19 @@ async def channel_settings_screen(c, scope, object_id):
         "reply_probability",
         "reply_cooldown_seconds",
     ):
-        label, _, _, kind = CHANNEL_SETTING_FIELDS[field]
+        label, _, attr, kind = CHANNEL_SETTING_FIELDS[field]
         value = channel_setting_value(account, binding, field)
+        inherited = binding is not None and getattr(binding, attr) is None
+        origin = " · от аккаунта" if inherited else ""
+        # Match the order used in channel_monitor: channel, assigned agent, account.
+        if field in {"reply_probability", "reply_cooldown_seconds"} and agent:
+            override = getattr(agent, "channel_" + attr)
+            if override is not None and inherited:
+                value = override
+                origin = " · от агента"
+            elif override is not None and binding is None:
+                shown_override = format_duration(override) if kind == "seconds" else f"{override}%"
+                origin = f" · у агента {shown_override}"
         if kind == "text":
             shown = "заданы" if str(value).strip() else "не заданы"
         elif kind == "seconds":
@@ -408,9 +410,8 @@ async def channel_settings_screen(c, scope, object_id):
             shown = f"{value}%"
         else:
             shown = str(value)
-        lines.append(f"{label}: {shown}")
-        prefix = "g" if scope == "global" else "c"
-        rows.append([(f"✏️ {label}", f"channel:edit:{prefix}:{object_id}:{field}")])
+        lines.append(f"{label}: {shown}{origin}")
+        rows.append([(label, f"channel:edit:{prefix}:{object_id}:{field}")])
     if scope == "channel":
         learning_state = (
             "идёт"
@@ -422,14 +423,11 @@ async def channel_settings_screen(c, scope, object_id):
             else "не запускалось"
         )
         lines.append(f"Автообучение: {learning_state}")
-        lines.append("Автообучение: до 200 постов и до 100 комментариев к каждому.")
-        rows.append([("🧠 Автообучение по последним 200 постам", f"channel:learn:{object_id}")])
-        rows.append([("↩️ Сбросить настройки канала к глобальным", f"channel:inherit:{object_id}")])
-        rows.append([("⬅️ К карточке канала", f"channel:open:{account.id}:{binding.channel_id}")])
-    else:
-        rows.append([("⬅️ К каналам аккаунта", f"channel:account:{account.id}")])
-    rows.append([("🏠 Главное меню", "nav:home")])
-    await edit(c, "\n".join(lines), kb(rows))
+        if binding.learning_status != "training":
+            rows.append([("🧠 Обучить на 200 постах", f"channel:learn:{object_id}")])
+        rows.append([("↩️ Сбросить настройки канала", f"channel:inherit:{object_id}")])
+    route = "gsettings" if scope == "global" else "csettings"
+    await edit(c, "\n".join(lines), kb(rows), screen=f"channel:{route}:{object_id}")
 
 
 @router.callback_query(F.data.startswith("channel:gsettings:"))
@@ -483,7 +481,7 @@ async def channel_comment_policy_screen(c, scope, object_id):
             "и передаёт публикацию на анализ сразу."
         )
     description = (
-        f"💬 Условие по комментариям {icon}\n"
+        f"💬 Ожидание комментариев {icon}\n"
         f"Состояние: {'включено' if enabled else 'выключено'} · {source}.\n"
         f"Минимум: {minimum}\n"
         f"Время ожидания: {format_duration(wait_seconds)} ({wait_seconds} сек.)\n"
@@ -504,16 +502,12 @@ async def channel_comment_policy_screen(c, scope, object_id):
     rows.append(
         [
             (
-                "⚙️ Настроить минимум, ожидание и действие",
+                "⚙️ Порог, время и действие",
                 f"channel:commentpolicy:config:{prefix}:{object_id}",
             )
         ]
     )
-    back = (
-        f"channel:gsettings:{account.id}" if binding is None else f"channel:csettings:{binding.id}"
-    )
-    rows.append([("⬅️ К настройкам канала", back)])
-    await edit(c, description, kb(rows))
+    await edit(c, description, kb(rows), screen=f"channel:commentpolicy:open:{prefix}:{object_id}")
 
 
 async def channel_comment_policy_config_screen(c, scope, object_id):
@@ -536,7 +530,7 @@ async def channel_comment_policy_config_screen(c, scope, object_id):
     }
     prefix = "g" if scope == "g" else "c"
     description = (
-        "⚙️ Параметры условия по комментариям\n\n"
+        "⚙️ Условия ожидания\n\n"
         f"Условие: {'включено' if enabled else 'выключено'}\n"
         f"Минимум комментариев: {minimum}\n"
         f"Интервал ожидания: {format_duration(wait_seconds)} ({wait_seconds} сек.)\n"
@@ -560,13 +554,14 @@ async def channel_comment_policy_config_screen(c, scope, object_id):
         ],
         [
             (
-                f"⏭ Действие после ожидания · {action_labels[action]}",
+                "⏭ Сменить действие после ожидания",
                 f"channel:commentpolicy:action:{prefix}:{object_id}",
             )
         ],
-        [("⬅️ Назад", f"channel:commentpolicy:open:{prefix}:{object_id}")],
     ]
-    await edit(c, description, kb(rows))
+    await edit(
+        c, description, kb(rows), screen=f"channel:commentpolicy:config:{prefix}:{object_id}"
+    )
 
 
 @router.callback_query(F.data.startswith("channel:commentpolicy:open:"))
@@ -775,13 +770,6 @@ async def channel_setting_save(m: Message, state: FSMContext):
             if field == "wait_seconds":
                 binding.comment_wait_seconds = value
         await db.commit()
-    destination = (
-        f"channel:commentpolicy:config:{scope}:{object_id}"
-        if field in {"wait_seconds", "min_comments"}
-        else f"channel:gsettings:{object_id}"
-        if scope == "g"
-        else f"channel:csettings:{object_id}"
-    )
     shown = (
         format_duration(value)
         if kind == "seconds"
@@ -793,7 +781,7 @@ async def channel_setting_save(m: Message, state: FSMContext):
         m,
         state,
         f"✅ {label}: {shown}",
-        kb([[("⬅️ К настройкам", destination)], [("🏠 Главное меню", "nav:home")]]),
+        kb([]),
     )
 
 
@@ -838,7 +826,7 @@ async def channel_chat_replies_inherit(c):
             return
         binding.chat_replies_enabled_override = None
         await db.commit()
-    await channel_chat_replies_screen(c, "channel", binding_id)
+    await channel_chat_replies_screen(c, "c", binding_id)
 
 
 async def channel_chat_replies_screen(c, scope, object_id):
@@ -871,7 +859,7 @@ async def channel_chat_replies_screen(c, scope, object_id):
         else f"в обсуждении канала «{binding.title}»"
     )
     description = (
-        f"Ответы людям в комментариях {icon}\n"
+        f"💬 Диалоги с читателями {icon}\n"
         f"Сейчас {status} · {source}.\n\n"
         f"Эта настройка управляет дальнейшим общением {subject}. "
         "Если пользователь отвечает на сообщение, отправленное аккаунтом, "
@@ -896,16 +884,13 @@ async def channel_chat_replies_screen(c, scope, object_id):
         rows.append(
             [
                 (
-                    "↩️ Наследовать глобальную настройку",
+                    "↩️ Как в настройках аккаунта",
                     f"channel:chatreplies:inherit:{object_id}",
                 )
             ]
         )
-    back = (
-        f"channel:gsettings:{account.id}" if binding is None else f"channel:csettings:{binding.id}"
-    )
-    rows.append([("⬅️ К настройкам", back)])
-    await edit(c, description, kb(rows))
+    prefix = "g" if scope == "g" else "c"
+    await edit(c, description, kb(rows), screen=f"channel:chatreplies:info:{prefix}:{object_id}")
 
 
 @router.callback_query(F.data.startswith("channel:chatreplies:info:"))
@@ -964,6 +949,25 @@ async def channel_legacy_action(c):
 
 
 @router.callback_query(F.data.startswith("channel:inherit:"))
+async def confirm_channel_inherit(c):
+    if not await check_cb(c):
+        return
+    binding_id = int(c.data.split(":")[2])
+    async with SessionFactory() as db:
+        binding = await db.get(ChannelBinding, binding_id)
+    if not binding:
+        await c.answer("Канал не найден.", show_alert=True)
+        return
+    await edit(
+        c,
+        f"↩️ Сбросить настройки канала «{binding.title}»?\n\n"
+        "Бот удалит индивидуальные правила и вернёт значения аккаунта и агента.",
+        kb([[("Да, сбросить", f"channel:inheritconfirm:{binding_id}")]]),
+        cancel_to=f"channel:csettings:{binding_id}",
+    )
+
+
+@router.callback_query(F.data.startswith("channel:inheritconfirm:"))
 async def channel_inherit(c):
     if not await check_cb(c):
         return
@@ -1037,13 +1041,8 @@ async def channel_history(c):
     if not rows:
         await edit(
             c,
-            f"🧾 История анализа каналов аккаунта #{aid} пока пуста.",
-            kb(
-                [
-                    [("⬅️ К каналам аккаунта", f"channel:account:{aid}")],
-                    [("🏠 Главное меню", "nav:home")],
-                ]
-            ),
+            f"🧾 История анализа · #{aid}\n\nРезультатов пока нет.",
+            kb([]),
         )
         return
     buttons = [
@@ -1055,10 +1054,11 @@ async def channel_history(c):
         ]
         for row in rows
     ]
-    buttons += [
-        [("⬅️ К каналам аккаунта", f"channel:account:{aid}"), ("🏠 Главное меню", "nav:home")]
-    ]
-    await edit(c, f"🧾 Последние анализы аккаунта #{aid}.", kb(buttons))
+    await edit(
+        c,
+        f"🧾 История анализа · #{aid}\n\nПоследние публикации всех каналов аккаунта.",
+        kb(buttons),
+    )
 
 
 @router.callback_query(F.data.startswith("channel:analysis:"))
@@ -1098,13 +1098,4 @@ async def channel_analysis_view(c):
         f"Вариант комментария к публикации:\n{row.suggested_response[:1800] or 'ИИ не предложил публиковать комментарий.'}"
         + (f"\n\nОшибка публикации: {row.publication_error[:700]}" if row.publication_error else "")
     )
-    await edit(
-        c,
-        text,
-        kb(
-            [
-                [("⬅️ История анализа", f"channel:history:{row.account_id}")],
-                [("🏠 Главное меню", "nav:home")],
-            ]
-        ),
-    )
+    await edit(c, text[:4096], kb([]))
