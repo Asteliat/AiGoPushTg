@@ -3,17 +3,23 @@
 import asyncio
 import os
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from redis.asyncio import Redis
 from sqlalchemy import text
 
+from app.services import agent_comparison
+from app.services.budgets import BudgetExceeded, budget_report, metered_request, save_budget
 from app.services.notifications import _claim, cancel_destination
 from app.services.reply_diagnostics import MAX_EVENTS, DecisionTrace, journal_page, record_decision
 from app.services.reply_simulator import simulate
 from app.storage.db import SessionFactory, engine
 from app.storage.models import Account, AIAgent, AppSetting, ChatBinding, OutboxNotification
-from app.workers.redis_keys import CAS_DELETE, CAS_EXPIRE, reply_cooldown, reply_decisions
+from app.workers.redis_keys import (
+    CAS_DELETE, CAS_EXPIRE, COMPARISON_QUEUE, comparison_job, reply_cooldown, reply_decisions,
+)
 
 
 async def check_outbox():
@@ -86,6 +92,57 @@ async def check_reply_tools():
         assert await journal_page(redis, aid) == (page, more)
 
 
+async def check_ai_accounting():
+    """Race real reservations and Redis job claims with no external provider."""
+    async with SessionFactory.begin() as db:
+        left, right = [
+            AIAgent(name=f"ci-{side}", api_key="fixture", base_url="https://invalid.example")
+            for side in ("left", "right")
+        ]
+        db.add_all([left, right])
+        await db.flush()
+        await save_budget(db, "agent", left.id, daily_usd=10,
+                          input_per_million=0, output_per_million=1_000_000)
+
+    async def provider(**kwargs):
+        await asyncio.sleep(0.1)
+        return SimpleNamespace(usage={"prompt_tokens": 1, "completion_tokens": 8})
+
+    async def attempt():
+        return await metered_request(
+            provider, agent_id=left.id, account_id=None, purpose="comparison",
+            messages=[], max_tokens=8,
+        )
+
+    outcomes = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
+    assert sum(isinstance(item, BudgetExceeded) for item in outcomes) == 1
+    async with SessionFactory() as db:
+        report = await budget_report(db)
+        stats = next(row for row in report["agents"] if row["id"] == left.id)
+        assert stats["calls"] == 1 and stats["cost_usd"] == "8" and stats["held_usd"] == "0"
+
+    async with Redis.from_url("redis://localhost:6379/1", decode_responses=True) as redis:
+        nonce = str(uuid4())
+
+        async def submit():
+            async with SessionFactory() as db:
+                return await agent_comparison.start_comparison(
+                    db, redis, left_id=left.id, right_id=right.id, scenario="booking",
+                    paid_consent=True, request_id=nonce,
+                )
+
+        first, second = await asyncio.gather(submit(), submit())
+        assert first == second and await redis.lpop(COMPARISON_QUEUE) == first
+        assert not await redis.llen(COMPARISON_QUEUE)
+        generate = AsyncMock(return_value="synthetic result")
+        with patch.object(agent_comparison, "generate_reply", generate):
+            await asyncio.gather(*(agent_comparison.process_comparison(redis, first) for _ in range(2)))
+        assert generate.await_count == 2
+        result = await agent_comparison.get_comparison(redis, first)
+        assert result["status"] == "done" and len(result["results"]) == 2
+        assert 0 < await redis.ttl(comparison_job(first)) <= 300
+
+
 async def main():
     if os.getenv("GITHUB_ACTIONS") != "true":
         raise RuntimeError("Run only in the isolated CI services job")
@@ -104,6 +161,7 @@ async def main():
             )
         await check_outbox()
         await check_reply_tools()
+        await check_ai_accounting()
     finally:
         await engine.dispose()
 

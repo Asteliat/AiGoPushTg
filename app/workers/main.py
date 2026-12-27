@@ -9,6 +9,7 @@ import os
 from aiogram import Bot
 from redis.asyncio import Redis
 
+from app.services.agent_comparison import comparison_loop
 from app.services.notifications import dispatch_pending_notifications
 from app.services.analytics import collect
 from app.services.operations import monitor as monitor_health
@@ -81,6 +82,7 @@ async def main() -> None:
         asyncio.create_task(manager_loop(worker, connector)),
         asyncio.create_task(notification_dispatcher(worker)),
         asyncio.create_task(draft_dispatcher(worker)),
+        asyncio.create_task(comparison_loop(worker.redis)),
     ]
     try:
         await asyncio.gather(*tasks)

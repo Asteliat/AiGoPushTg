@@ -57,7 +57,11 @@ TRIGGER_CONTEXT_POLICY = (
 )
 
 
-async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructions: str, examples: list[tuple[str, str]], proactive: bool = False, conversation_context: str = "", trigger_mode: bool = False, account_id: int | None = None) -> str:
+async def generate_reply(
+    *, agent: AIAgent, incoming_text: str, style_instructions: str, examples: list[tuple[str, str]],
+    proactive: bool = False, conversation_context: str = "", trigger_mode: bool = False,
+    account_id: int | None = None, before_request=None,
+) -> str:
     if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
     if not agent.base_url.strip() or not agent.model.strip():
@@ -76,6 +80,7 @@ async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructio
     try:
         response = await chat_completion_with_retry(client,
             agent_id=agent.id, account_id=account_id,
+            before_request=before_request,
             purpose="comparison" if account_id is None else "trigger" if trigger_mode else "chat",
             model=agent.model, temperature=0.7,
             messages=[
