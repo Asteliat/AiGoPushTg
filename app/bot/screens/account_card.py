@@ -70,8 +70,8 @@ async def _account_card(account_id: int):
         drafts = ""
         if account.reply_mode == "manual":
             drafts = (
-                "📨 Получатели черновиков настроены\n" if await replies_configured(db)
-                else "⚠️ Черновики остановлены. Настройте получателей в «ИИ и агент».\n"
+                "📨 Уведомления о черновиках настроены\n" if await replies_configured(db)
+                else "📥 Черновики доступны в главном меню. Уведомления не настроены.\n"
             )
     chats, channels = await chat_and_channel_counts(account_id)
     previous_id, next_id = await neighbour_account_ids(account_id)

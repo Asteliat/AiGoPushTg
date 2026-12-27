@@ -14,6 +14,7 @@ from app.settings import get_settings
 from app.workers.challenge_watcher import ChallengeWatcher
 from app.workers.channel_monitor import install_channel_monitor
 from app.workers.connection import AccountConnector
+from app.workers.draft_dispatcher import draft_dispatcher
 from app.workers.lease import release_session_lease
 from app.workers.manager import manager_loop
 from app.workers.reply_pipeline import on_message
@@ -75,6 +76,7 @@ async def main() -> None:
     tasks = [
         asyncio.create_task(manager_loop(worker, connector)),
         asyncio.create_task(notification_dispatcher(worker)),
+        asyncio.create_task(draft_dispatcher(worker)),
     ]
     try:
         await asyncio.gather(*tasks)

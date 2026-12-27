@@ -8,7 +8,6 @@ from sqlalchemy import or_, select
 
 from app.services.ai_responses import global_ai_enabled
 from app.services.channels import effective_channel_chat_replies_enabled
-from app.services.notifications import replies_configured
 from app.services.triggers import select_matching_trigger
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, ChannelBinding, ChatBinding, TriggerRule
@@ -141,7 +140,6 @@ async def reply_allowed(
             or not expected_agent_id
             or account.ai_agent_id != expected_agent_id
             or not await global_ai_enabled(db)
-            or (expected_mode == "manual" and not await replies_configured(db))
         ):
             return False
         agent = await db.get(AIAgent, expected_agent_id)

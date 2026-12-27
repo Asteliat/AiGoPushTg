@@ -42,7 +42,6 @@ def outcome(env):
         "learning",
         "no_agent",
         "agent_off",
-        "manual_route",
         "chat_off",
         "invalid_mode",
     ],
@@ -55,9 +54,6 @@ async def test_early_gate_records_explanation_without_generating(reason, notify)
         env.factory.scalars_by_entity["ChatBinding"].enabled = False
     elif reason == "agent_off":
         env.factory.objects["AIAgent", 2].enabled = False
-    elif reason == "manual_route":
-        env.account.reply_mode = "manual"
-        env.factory.objects.pop(("AppSetting", "log_chat_ids_replies"))
     else:
         field, value = {
             "disabled": ("enabled", False),
@@ -87,12 +83,14 @@ async def test_unrelated_groups_and_outgoing_messages_do_not_fill_the_journal():
     "mode,queued,expected",
     [
         ("manual", True, "prepared"),
-        ("manual", False, "queue_error"),
+        ("manual", False, "prepared"),
         ("automatic", False, "sent"),
     ],
 )
 async def test_journal_distinguishes_draft_queue_and_delivery(mode, queued, expected, notify):
     env = Env(reply_mode=mode, text="@account1 private-input")
+    if not queued:
+        env.factory.objects.pop(("AppSetting", "log_chat_ids_replies"))
     notify.return_value = queued
     await env.run()
     entry = outcome(env)
