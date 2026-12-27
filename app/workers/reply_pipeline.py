@@ -9,28 +9,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-import re
 from datetime import datetime, timezone
 
 from telethon.errors import FloodWaitError
 
 from app.ai.provider import AIUnavailableError, NoReplyNeeded
-from app.services.ai_responses import (
-    generate_response,
-    global_ai_enabled,
-    passes_reply_probability,
-    resolve_agent_runtime_override,
-    resolve_runtime_override,
-)
+from app.services.ai_responses import generate_response, passes_reply_probability
+from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.services.challenge_monitor import extract_button_labels, is_challenge_prompt
 from app.services.confirmation_review import review_captions
-from app.services.notifications import replies_configured
 from app.storage.db import SessionFactory
-from app.storage.models import Account, AIAgent, AppSetting
+from app.storage.models import Account
 from app.workers import redis_keys
 from app.workers.autoresponder import process_static_autoresponder
 from app.workers.memory import read_conversation_context, remember_message
-from app.workers.send_policy import automatic_send_allowed, chat_reply_allowed, reply_allowed
+from app.workers.reply_rules import account_block, agent_configured, ai_access, ordinary_route, ordinary_rules
+from app.workers.send_policy import automatic_send_allowed, cooldown_remaining, reply_allowed
 from app.workers.trigger_replies import process_trigger_message
 
 
@@ -61,6 +55,27 @@ async def on_message(
     incoming = event.message.message.strip()
     if not incoming or event.message.out:
         return
+    # Do not journal unrelated groups, outgoing messages or non-text events.
+    trace = DecisionTrace(route="discussion" if allow_unbound else "dm" if event.is_private else "chat")
+    try:
+        await _process(
+            event, aid=aid, label=label, worker=worker, incoming=incoming, trace=trace,
+            allow_unbound=allow_unbound, channel_id=channel_id, extra_context=extra_context,
+            force_addressed=force_addressed, session_factory=session_factory, generate=generate,
+        )
+    except Exception:
+        if not trace.reason:
+            trace.set("processing_error")
+        raise
+    finally:
+        if trace.reason:
+            await record_decision(worker.redis, aid, event.chat_id, event.message.id, trace)
+
+
+async def _process(
+    event, *, aid, label, worker, incoming, trace, allow_unbound, channel_id,
+    extra_context, force_addressed, session_factory, generate,
+):
     sender_id = int(event.sender_id or 0)
     try:
         sender = await event.get_sender()
@@ -68,6 +83,7 @@ async def on_message(
             is_challenge_prompt(incoming, extract_button_labels(event.message))
             or (event.is_group and review_captions(event.message))
         ):
+            trace.set("verification")
             logging.info(
                 "Challenge prompt excluded from AI reply pipeline: account=%s chat=%s message=%s",
                 aid, event.chat_id, event.message.id,
@@ -78,43 +94,30 @@ async def on_message(
 
     async with session_factory() as db:
         current = await db.get(Account, aid)
-        if not current or not current.enabled or current.manual_pause:
+        if not current:
+            return
+        blocked = account_block(current)
+        if blocked:
+            trace.set(blocked)
             return
         if not current.ai_enabled:
-            if not allow_unbound:
+            trace.set("ai_disabled")
+            if not allow_unbound and event.is_private:
                 await process_static_autoresponder(
-                    event,
-                    db=db,
-                    account=current,
-                    incoming=incoming,
-                    sender_id=sender_id,
-                    redis=worker.redis,
-                    session_factory=session_factory,
+                    event, db=db, account=current, incoming=incoming, sender_id=sender_id,
+                    redis=worker.redis, session_factory=session_factory, trace=trace,
                 )
             return
-        if label is None and not allow_unbound:
-            return
-        if not await global_ai_enabled(db):
-            return
-        if current.learning_status in {"training", "stopping"}:
-            # Only the dedicated collector may sample explicitly selected chats.
+        reason, agent = await ai_access(
+            db, current, int(event.chat_id), selected=label is not None,
+            discussion=allow_unbound, channel_id=channel_id,
+        )
+        if reason:
+            trace.set(reason)
             return
         mode = current.reply_mode
         account_name = current.display_name
         expected_agent_id = current.ai_agent_id
-        if not expected_agent_id:
-            logging.info("Account %s has AI enabled but no agent assigned", aid)
-            return
-        if not await chat_reply_allowed(
-            db, current, int(event.chat_id), allow_unbound=allow_unbound, channel_id=channel_id
-        ):
-            return
-        if mode == "manual" and not await replies_configured(db):
-            logging.warning("No destination configured for manual replies, account=%s", aid)
-            return
-        agent = await db.get(AIAgent, expected_agent_id)
-        if not agent or not agent.enabled:
-            return
 
         # Trigger rules take precedence over ordinary mention/DM/proactive replies.
         if not allow_unbound and await process_trigger_message(
@@ -126,6 +129,7 @@ async def on_message(
             sender_id=sender_id,
             worker=worker,
             generate=generate,
+            trace=trace,
             session_factory=session_factory,
         ):
             return
@@ -145,47 +149,31 @@ async def on_message(
             }
             await remember_message(worker.redis, aid, int(event.chat_id), sender_id, item)
 
-        proactive = False
-        if event.is_group:
-            username = (current.username or "").strip().lstrip("@")
-            mentioned = bool(username and re.search(r"(?<!\w)@" + re.escape(username) + r"\b", incoming, re.IGNORECASE))
-            reply_to = await event.get_reply_message() if event.message.reply_to else None
-            addressed = force_addressed or mentioned or (reply_to and reply_to.sender_id == current.telegram_user_id)
-            if addressed:
-                probability_key = "mention_reply_probability"
-            else:
-                # Autonomous group replies are controlled only by the configured
-                # proactive probability (agent override -> global setting).
-                probability_key = "proactive_reply_probability"
-                proactive = True
-        elif event.is_private:
-            probability_key = "dm_reply_probability"
-        else:
+        if not (event.is_group or event.is_private):
+            return
+        parent = await event.get_reply_message() if event.is_group and event.message.reply_to else None
+        route = ordinary_route(
+            private=not event.is_group, username=current.username, incoming=incoming,
+            addressed=force_addressed or bool(parent and parent.sender_id == current.telegram_user_id),
+        )
+        proactive = route == "proactive"
+        trace.route = "discussion" if allow_unbound else route
+        rules = await ordinary_rules(db, current, agent, route)
+        roll = random.randint(1, 100)
+        if not passes_reply_probability(rules.probability, roll):
+            trace.set("probability", probability=rules.probability, roll=roll)
             return
 
-        setting = await db.get(AppSetting, probability_key)
-        global_probability = int(setting.value) if setting and setting.value.isdigit() else (0 if probability_key == "proactive_reply_probability" else 100)
-        probability = resolve_agent_runtime_override(
-            getattr(agent, probability_key + "_override"),
-            global_probability,
-        )
-        if not passes_reply_probability(probability, random.randint(1, 100)):
-            logging.info("Reply skipped by %s probability (%s%%) for account %s in chat %s", probability_key, probability, aid, event.chat_id)
-            return
-
-        cooldown_setting = await db.get(AppSetting, "reply_cooldown_seconds")
-        global_cooldown = int(cooldown_setting.value) if cooldown_setting and cooldown_setting.value.isdigit() else 0
-        cooldown_seconds = resolve_runtime_override(
-            current.reply_cooldown_seconds_override,
-            agent.reply_cooldown_seconds_override,
-            global_cooldown,
-        )
+        cooldown_seconds = rules.cooldown
         if cooldown_seconds > 0:
             allowed = await worker.redis.set(
                 redis_keys.reply_cooldown(aid, int(event.chat_id)), "1",
                 ex=cooldown_seconds, nx=True,
             )
             if not allowed:
+                trace.set("cooldown", wait=await cooldown_remaining(
+                    worker.redis, redis_keys.reply_cooldown(aid, int(event.chat_id))
+                ))
                 logging.info("Reply skipped by cooldown for account %s in chat %s", aid, event.chat_id)
                 return
         try:
@@ -195,13 +183,16 @@ async def on_message(
                 conversation_context=context, proactive=proactive,
             )
         except NoReplyNeeded:
+            trace.set("declined")
             logging.info("AI judged proactive message unnecessary for account %s in chat %s", aid, event.chat_id)
             return
         except AIUnavailableError as exc:
+            trace.set("generation_error" if agent_configured(agent) else "agent_setup")
             logging.warning("AI generation failed for account %s: %s", aid, exc)
             await worker.send_log(f"⚠️ Ошибка генерации ИИ\nАккаунт: {current.display_name} (#{aid})\nЧат: {label}\nОшибка: {str(exc)[:900]}", category="errors")
             return
         except Exception as exc:
+            trace.set("generation_error")
             logging.exception("Could not generate response for account %s", aid)
             await worker.send_log(f"⚠️ Не удалось создать ответ\nАккаунт: {current.display_name} (#{aid})\nЧат: {label}\nОшибка: {type(exc).__name__}: {str(exc)[:700]}", category="errors")
             return
@@ -213,6 +204,7 @@ async def on_message(
         return await reply_allowed(aid, int(event.chat_id), expected_agent_id, expected_mode=mode, **options)
 
     if not await still_allowed():
+        trace.set("changed")
         logging.info("Reply cancelled after settings changed, account=%s chat=%s", aid, event.chat_id)
         return
     sent = False
@@ -225,6 +217,7 @@ async def on_message(
             logging.warning("Telegram FloodWait for account %s: retry in %ss", aid, wait_seconds)
             await asyncio.sleep(wait_seconds)
             if not await still_allowed():
+                trace.set("changed")
                 return
             try:
                 sent_message = await (event.client.send_message(event.chat_id, draft.proposed_text) if proactive else event.reply(draft.proposed_text))
@@ -235,6 +228,7 @@ async def on_message(
         except Exception as exc:
             logging.exception("Automatic reply failed for account %s in chat %s", aid, event.chat_id)
             await worker.send_log(f"⚠️ Не удалось отправить ответ\nАккаунт: {account_name} (#{aid})\nЧат: {label}\nОшибка: {type(exc).__name__}: {str(exc)[:700]}", category="errors")
+        trace.set("sent" if sent else "send_error")
         if sent and memory_enabled:
             sent_item = {
                 "message_id": int(getattr(sent_message, "id", 0)),
@@ -253,4 +247,8 @@ async def on_message(
         text = f"⚠️ Ответ не отправлен\nАккаунт: {account_name} (#{aid})\nЧат: {label}\nТекст не сохранён; повторите обработку после проверки настроек."
     else:
         text = f"💬 Ответ подготовлен\nАккаунт: {account_name} (#{aid})\nЧат: {label}\nВходящее: {incoming[:900]}\nОтвет ИИ: {draft.proposed_text[:1400]}\nВ чат ничего не отправлено. Черновик включён в уведомление для оператора."
-    await worker.send_log(text, category="replies")
+    if mode == "manual":
+        trace.set("queue_error")
+    queued = await worker.send_log(text, category="replies")
+    if mode == "manual" and queued:
+        trace.set("prepared")

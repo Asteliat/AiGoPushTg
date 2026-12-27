@@ -1,6 +1,7 @@
 """Re-check the original destination and settings before delivering a draft."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
 from sqlalchemy import or_, select
@@ -11,6 +12,31 @@ from app.services.notifications import replies_configured
 from app.services.triggers import select_matching_trigger
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, ChannelBinding, ChatBinding, TriggerRule
+from app.workers import redis_keys
+
+
+async def cooldown_state(redis, *keys: str) -> tuple[bool | None, int | None]:
+    """Read-only snapshot. An unknown duration never implies permission to send."""
+    remaining = 0
+    try:
+        async with asyncio.timeout(1):
+            for key in keys:
+                if not await redis.exists(key):
+                    continue
+                ttl = await redis.ttl(key)
+                if ttl == -2:  # expired between EXISTS and TTL
+                    continue
+                if ttl == -1:  # present without an expiry
+                    return True, None
+                remaining = max(remaining, ttl, 1)
+    except Exception:
+        return None, None
+    return bool(remaining), remaining or None
+
+
+async def cooldown_remaining(redis, *keys: str) -> int | None:
+    """Best-effort timing for diagnostics after an actual cooldown rejection."""
+    return (await cooldown_state(redis, *keys))[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +48,16 @@ class TriggerMatch:
     instructions: str
     cooldown_seconds: int
     message_cooldown_seconds: int
+    scope: str
+
+    def cooldowns(self, account_id: int) -> dict[str, int]:
+        # A previous rule can block this one even when our own global interval is zero.
+        timers = {
+            redis_keys.trigger_message_cooldown(account_id): self.message_cooldown_seconds,
+        }
+        if self.cooldown_seconds > 0:
+            timers[redis_keys.trigger_cooldown(account_id, self.rule_id)] = self.cooldown_seconds
+        return timers
 
 
 async def matching_trigger(db, account_id: int, incoming: str) -> TriggerMatch | None:
@@ -41,7 +77,8 @@ async def matching_trigger(db, account_id: int, incoming: str) -> TriggerMatch |
         return None
     return TriggerMatch(
         rule.id, term, rule.response_instructions,
-        int(rule.cooldown_seconds or 0), int(rule.message_cooldown_seconds or 0),
+        max(0, int(rule.cooldown_seconds or 0)), max(0, int(rule.message_cooldown_seconds or 0)),
+        "local" if rule.account_id is not None else rule.apply_mode,
     )
 
 

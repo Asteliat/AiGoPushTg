@@ -9,10 +9,43 @@ session method, the test must fail loudly instead of silently passing.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 from app.workers import redis_keys
+
+
+class FakeStreamPipeline:
+    """Subset of transactional commands used by the reply journal."""
+
+    def __init__(self, redis):
+        self.redis = redis
+        self.commands = []
+
+    def xadd(self, key, fields, *, maxlen, approximate):
+        def append():
+            stream = self.redis.streams.setdefault(key, [])
+            seq = self.redis.sequence
+            self.redis.sequence += 1
+            stream.insert(0, (f"{int(time.time() * 1000)}-{seq}", {k: str(v) for k, v in fields.items()}))
+            del stream[maxlen:]
+        self.commands.append(append)
+
+    def xtrim(self, key, *, minid, approximate):
+        def trim():
+            self.redis.streams[key] = [
+                entry for entry in self.redis.streams[key] if entry[0] >= minid
+            ]
+        self.commands.append(trim)
+
+    def expire(self, key, seconds):
+        self.commands.append(lambda: self.redis.expires.update({key: seconds}))
+
+    async def execute(self):
+        for command in self.commands:
+            command()
 
 
 class FakeRedis:
@@ -25,6 +58,16 @@ class FakeRedis:
         self.evals: list[tuple[str, tuple]] = []
         self.deleted: list[str] = []
         self.closed = False
+        self.streams = {}
+        self.sequence = 0
+
+    @asynccontextmanager
+    async def pipeline(self, *, transaction=True):
+        assert transaction
+        yield FakeStreamPipeline(self)
+
+    async def xrevrange(self, key, *, min, count):
+        return [entry for entry in self.streams.get(key, []) if entry[0] >= min][:count]
 
     async def set(self, key, value, nx=False, ex=None):
         if nx and key in self.values:

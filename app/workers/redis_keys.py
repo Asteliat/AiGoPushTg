@@ -24,6 +24,10 @@ CAS_EXPIRE = (
 WORKER_HEARTBEAT = f"aigopushtg:worker:last_seen:{socket.gethostname()}"
 
 
+def reply_decisions(account_id: int) -> str:
+    return f"aigopushtg:reply-decisions:{account_id}"
+
+
 def session_lease(account_id: int) -> str:
     return f"aigopushtg:telegram-session:{account_id}"
 

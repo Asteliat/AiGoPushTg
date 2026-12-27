@@ -29,10 +29,16 @@ from app.services.channels import (
 )
 from app.services.ai_responses import global_ai_enabled
 from app.services.learning_access import authorized_agent
+from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, ChannelAnalysis, ChannelBinding, ChannelPostState
 from app.workers import redis_keys
-from app.workers.channel_publication import first_defined, publication_status_text
+from app.workers.channel_publication import (
+    channel_cooldown,
+    channel_probability,
+    publication_status_text,
+)
+from app.workers.send_policy import cooldown_remaining
 from app.workers.channel_recovery import (
     MAX_RECOVERY_AGE,
     PROCESSING_STALE_MINUTES,
@@ -65,6 +71,17 @@ PUBLISHED_REPLY_COMMENT_LIMIT = 100
 DISCUSSION_COMMENT_SCAN_LIMIT = 100
 DISCUSSION_COMMENT_CONTEXT_LIMIT = 10
 
+_PUBLICATION_REASONS = {
+    "published": "channel_published",
+    "manual": "channel_manual",
+    "skipped_probability": "channel_probability",
+    "skipped_ai": "channel_declined",
+    "skipped_cooldown": "channel_cooldown",
+    "needs_review": "channel_review",
+    "skipped_policy": "channel_policy",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class PostClaim:
     """What processing a channel post needs after it has been claimed."""
@@ -74,6 +91,7 @@ class PostClaim:
     comment_policy_action: str
     min_comments: int
     wait_seconds: int
+    was_retry: bool = False
 
 
 
@@ -143,7 +161,7 @@ class ChannelMonitor:
 
     async def _publish_comment(
         self, *, account, channel_id, post_id, post_date, recovering,
-        group_entity, group_peer_id, root_message_id, post_token,
+        group_entity, group_peer_id, root_message_id, post_token, trace: DecisionTrace,
     ) -> str | None:
         """Reserve one send in PostgreSQL and never re-send an uncertain publication."""
         cooldown_lock = redis_keys.channel_cooldown_lock(self.account_id, channel_id)
@@ -195,11 +213,7 @@ class ChannelMonitor:
                         current.publication_status = "manual"
                         await db.commit()
                         return current.publication_status
-                    cooldown = max(0, int(first_defined(
-                        binding.reply_cooldown_seconds_override,
-                        agent.channel_reply_cooldown_seconds_override,
-                        fresh.channel_reply_cooldown_seconds,
-                    ) or 0))
+                    cooldown = channel_cooldown(fresh, agent, binding).value
                     if cooldown:
                         locked = bool(await self.redis.set(
                             cooldown_lock, lock_token, nx=True, ex=COOLDOWN_LOCK_TTL
@@ -210,6 +224,7 @@ class ChannelMonitor:
                                 next_retry_at=_utcnow() + timedelta(seconds=60),
                                 last_error="another channel publication is in progress",
                             )
+                            trace.set("channel_busy", wait=60)
                             return None
                         if await self.redis.exists(cooldown_key):
                             current.publication_status = "skipped_cooldown"
@@ -258,7 +273,7 @@ class ChannelMonitor:
                 await self._release_lock(cooldown_lock, lock_token)
 
     async def _resolve_discussion(
-        self, channel_entity, channel_id: int, post_id: int
+        self, channel_entity, channel_id: int, post_id: int, trace: DecisionTrace
     ) -> tuple[object, object, int, int] | None:
         """Resolve the linked discussion group and the root message of a post.
 
@@ -273,6 +288,7 @@ class ChannelMonitor:
                 next_retry_at=_utcnow() + timedelta(minutes=5),
                 last_error=f"discussion lookup: {type(exc).__name__}",
             )
+            trace.set("channel_discussion", wait=300)
             logging.exception(
                 "Channel discussion lookup failed: account=%s channel_id=%s post_id=%s",
                 self.account_id, channel_id, post_id,
@@ -298,6 +314,7 @@ class ChannelMonitor:
                 next_retry_at=_utcnow() + timedelta(minutes=30),
                 last_error="linked discussion group or root message unavailable",
             )
+            trace.set("channel_discussion", wait=1800)
             logging.warning(
                 "Channel discussion target unavailable: account=%s channel_id=%s post_id=%s",
                 self.account_id, channel_id, post_id,
@@ -316,7 +333,7 @@ class ChannelMonitor:
 
     async def _claim_post(
         self, channel_id: int, post_id: int, stored_post_text: str, channel_title: str,
-        *, post_date, recovering: bool,
+        *, post_date, recovering: bool, trace: DecisionTrace,
     ) -> PostClaim | None:
         """Mark the post as processing and return what the pipeline needs.
 
@@ -325,6 +342,7 @@ class ChannelMonitor:
         or its retry time has not come yet.
         """
         was_waiting = False
+        was_retry = False
         comment_policy_enabled = False
         comment_policy_action = "wait"
         min_comments = 2
@@ -334,17 +352,31 @@ class ChannelMonitor:
             binding = await db.scalar(select(ChannelBinding).where(
                 ChannelBinding.account_id == self.account_id,
                 ChannelBinding.channel_id == channel_id,
-                ChannelBinding.enabled.is_(True),
-                ChannelBinding.reply_enabled.is_(True),
             ))
-            if (
-                not account or not binding or not account.enabled or account.manual_pause
-                or not account.ai_enabled or not await global_ai_enabled(db)
-                or not account.ai_agent_id
-                or not post_is_current(
-                    post_date, binding.activated_at, _utcnow(), recovering=recovering
-                )
+            if not account or not binding:
+                # Ignore unrelated subscriptions the operator never added.
+                return
+            if not binding.enabled or not binding.reply_enabled:
+                if not recovering:
+                    trace.set("channel_disabled")
+                return
+            if not account.enabled or account.manual_pause:
+                if not recovering:
+                    trace.set("paused" if account.manual_pause else "disabled")
+                return
+            if not account.ai_enabled or not await global_ai_enabled(db):
+                if not recovering:
+                    trace.set("channel_ai_off")
+                return
+            if not account.ai_agent_id:
+                if not recovering:
+                    trace.set("channel_agent")
+                return
+            if not post_is_current(
+                post_date, binding.activated_at, _utcnow(), recovering=recovering
             ):
+                if not recovering:
+                    trace.set("channel_policy")
                 return
 
             (
@@ -362,6 +394,7 @@ class ChannelMonitor:
             now = _utcnow()
             if state:
                 was_waiting = state.status == "waiting"
+                was_retry = state.status in {"retry", "processing"}
                 legacy_skip = state.status == "done" and is_legacy_comment_threshold_skip(state.last_error)
                 if not legacy_skip and not should_scan_recovered_post(
                     status=state.status,
@@ -394,6 +427,7 @@ class ChannelMonitor:
             await db.commit()
         return PostClaim(
             was_waiting=was_waiting,
+            was_retry=was_retry,
             comment_policy_enabled=comment_policy_enabled,
             comment_policy_action=comment_policy_action,
             min_comments=min_comments,
@@ -648,6 +682,7 @@ class ChannelMonitor:
         post_token = uuid4().hex
         lock_acquired = False
         post_date = getattr(post_message, "date", None)
+        trace = DecisionTrace(route="channel")
         try:
             lock_acquired = bool(await self.redis.set(
                 lock_key, post_token, nx=True, ex=POST_LOCK_TTL
@@ -656,7 +691,7 @@ class ChannelMonitor:
                 return
             claim = await self._claim_post(
                 channel_id, post_id, stored_post_text, channel_title,
-                post_date=post_date, recovering=recovering,
+                post_date=post_date, recovering=recovering, trace=trace,
             )
             if claim is None:
                 return
@@ -666,7 +701,7 @@ class ChannelMonitor:
             min_comments = claim.min_comments
             wait_seconds = claim.wait_seconds
             resolved = await self._resolve_discussion(
-                channel_entity, channel_id, post_id
+                channel_entity, channel_id, post_id, trace
             )
             if resolved is None:
                 return
@@ -716,6 +751,8 @@ class ChannelMonitor:
                     "channel_id=%s post_id=%s count=%s minimum=%s retry_in=%ss",
                     self.account_id, channel_id, post_id, len(comments), min_comments, delay_seconds,
                 )
+                if not was_waiting:
+                    trace.set("channel_wait", wait=delay_seconds)
                 return
             if threshold_decision == "skip":
                 reason = (
@@ -732,6 +769,7 @@ class ChannelMonitor:
                     channel_id, post_id, status="done",
                     next_retry_at=None, last_error=reason,
                 )
+                trace.set("channel_threshold")
                 return
 
             async with SessionFactory() as db:
@@ -752,6 +790,7 @@ class ChannelMonitor:
                         next_retry_at=_utcnow() + timedelta(minutes=2),
                         last_error="account or channel paused during processing",
                     )
+                    trace.set("channel_policy", wait=120)
                     return
 
                 agent = await db.get(AIAgent, account.ai_agent_id)
@@ -761,13 +800,10 @@ class ChannelMonitor:
                         next_retry_at=_utcnow() + timedelta(minutes=5),
                         last_error="assigned AI agent unavailable",
                     )
+                    trace.set("channel_agent", wait=300)
                     return
 
-                probability = first_defined(
-                    binding.reply_probability_override,
-                    agent.channel_reply_probability_override,
-                    account.channel_reply_probability,
-                )
+                probability = min(100, channel_probability(account, agent, binding).value)
                 reply_requested = channel_reply_probability_passes(probability)
 
                 image_data_uri = await self.download_post_image_data_uri(post_message)
@@ -794,6 +830,7 @@ class ChannelMonitor:
                 # Existing analyses from before publication support was introduced are
                 # deliberately not published retroactively.
                 if result.publication_status == "legacy":
+                    trace.set("channel_legacy")
                     await db.commit()
                     notification_status = "Ранее сохранённый анализ; автоматическая публикация не выполнялась."
                     label = "по теме" if result.on_topic else "не по теме"
@@ -833,9 +870,14 @@ class ChannelMonitor:
                     group_peer_id=group_peer_id,
                     root_message_id=root_message_id,
                     post_token=post_token,
+                    trace=trace,
                 )
                 if publication_status is None:
                     return
+            if reason := _PUBLICATION_REASONS.get(publication_status):
+                # A retry may reuse a stored analysis. The current draw then says
+                # nothing about the original probability or model's decision.
+                trace.set(reason, probability=None if claim.was_retry else probability)
             label = "по теме" if result.on_topic else "не по теме"
             status_text = publication_status_text(publication_status)
             notification = (
@@ -851,6 +893,8 @@ class ChannelMonitor:
             await self.update_state(channel_id, post_id, status="done", next_retry_at=None, last_error="")
 
         except AIUnavailableError as exc:
+            if not trace.reason:
+                trace.set("channel_ai_error", wait=300)
             logging.warning(
                 "Channel AI analysis unavailable: account=%s channel_id=%s post_id=%s error=%s",
                 self.account_id, channel_id, post_id, exc,
@@ -878,6 +922,7 @@ class ChannelMonitor:
                         ChannelAnalysis.post_id == post_id,
                     ))
                     if failed_analysis and failed_analysis.publication_status == "publishing":
+                        trace.set("channel_review")
                         failed_analysis.publication_error = f"{type(exc).__name__}: {str(exc)[:500]}"
                         await db.commit()
             except Exception:
@@ -887,6 +932,8 @@ class ChannelMonitor:
                 next_retry_at=_utcnow() + timedelta(minutes=5),
                 last_error=f"{type(exc).__name__}: {str(exc)[:400]}",
             )
+            if not trace.reason:
+                trace.set("channel_retry", wait=300)
             await self.send_log(
                 f"⚠️ Ошибка обработки публикации #{post_id} канала {channel_title}: "
                 f"{type(exc).__name__}: {str(exc)[:400]}",
@@ -898,6 +945,12 @@ class ChannelMonitor:
                     await self._release_lock(lock_key, post_token)
             finally:
                 self.active_posts.discard(key)
+            if trace.reason:
+                if trace.reason == "channel_cooldown":
+                    trace.wait = await cooldown_remaining(
+                        self.redis, redis_keys.channel_reply_cooldown(self.account_id, channel_id)
+                    )
+                await record_decision(self.redis, self.account_id, channel_id, post_id, trace)
 
     async def process_channel_learning(self, binding_id: int) -> None:
         started = None

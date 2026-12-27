@@ -4,15 +4,58 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass, field
 
 from sqlalchemy import select
 
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AppSetting
 from app.workers import redis_keys
+from app.workers.send_policy import cooldown_remaining
 
 _MESSAGE_DEDUPE_TTL = 30 * 24 * 3600
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+@dataclass(frozen=True, slots=True)
+class StaticReply:
+    """One immutable snapshot, shared by the real responder and preview."""
+
+    enabled: bool
+    response: str = field(repr=False)
+    terms: tuple[str, ...] = field(repr=False)
+    cooldown: int
+
+    def skip_reason(self, incoming: str) -> str | None:
+        if not self.enabled:
+            return "ai_disabled"
+        if not self.response:
+            return "static_empty"
+        folded = incoming.casefold()
+        if self.terms and not any(term in folded for term in self.terms):
+            return "static_miss"
+        return None
+
+
+async def static_reply_settings(db, account_id: int) -> StaticReply:
+    prefix = f"autoresponder.{account_id}."
+    keys = [prefix + key for key in ("enabled", "keywords", "response", "cooldown_seconds")]
+    rows = (await db.scalars(select(AppSetting).where(AppSetting.key.in_(keys)))).all()
+    values = {row.key.removeprefix(prefix): row.value or "" for row in rows}
+    try:
+        cooldown = max(0, min(86400, int(values.get("cooldown_seconds") or 0)))
+    except ValueError:
+        cooldown = 0
+    return StaticReply(
+        enabled=values.get("enabled", "").lower() in _TRUTHY,
+        response=values.get("response", "").strip(),
+        terms=tuple(
+            item.strip().casefold()
+            for item in re.split(r"[,;\n]", values.get("keywords", ""))
+            if item.strip()
+        ),
+        cooldown=cooldown,
+    )
 
 
 async def process_static_autoresponder(
@@ -24,63 +67,53 @@ async def process_static_autoresponder(
     sender_id: int,
     redis,
     session_factory=SessionFactory,
+    trace=None,
 ) -> bool:
     """Private-chat autoresponder, strictly disabled whenever account AI is enabled."""
-    if not event.is_private or event.message.out or not incoming.strip():
-        return False
-    aid = int(account.id)
-    values = {}
-    keys = [
-        f"autoresponder.{aid}.enabled",
-        f"autoresponder.{aid}.keywords",
-        f"autoresponder.{aid}.response",
-        f"autoresponder.{aid}.cooldown_seconds",
-    ]
-    query = select(AppSetting).where(AppSetting.key.in_(keys))
-    rows = (await db.scalars(query)).all()
-    values = {row.key: row.value for row in rows}
-    if values.get(keys[0], "false").lower() not in _TRUTHY:
-        return False
-    response = (values.get(keys[2], "") or "").strip()
-    if not response:
-        return False
-    terms = [
-        item.strip().casefold()
-        for item in re.split(r"[,;\n]", values.get(keys[1], ""))
-        if item.strip()
-    ]
-    folded = incoming.casefold()
-    if terms and not any(term in folded for term in terms):
-        return False
-
-    # Release the read connection before doing Redis and Telegram I/O.
-    await db.commit()
-    # Reserve the message before sending so a worker reconnect cannot double-reply.
-    dedupe_key = redis_keys.autoresponder_message(aid, int(event.chat_id), int(event.message.id))
-    reserved = await redis.set(dedupe_key, "1", nx=True, ex=_MESSAGE_DEDUPE_TTL)
-    if not reserved:
-        return True
-
+    reason = "storage_error"
+    wait = None
     try:
-        cooldown = max(0, min(86400, int(values.get(keys[3], "0") or 0)))
-    except ValueError:
-        cooldown = 0
-    if cooldown:
-        cooldown_key = redis_keys.autoresponder_cooldown(aid, sender_id)
-        allowed = await redis.set(cooldown_key, "1", nx=True, ex=cooldown)
-        if not allowed:
+        if not event.is_private or event.message.out or not incoming.strip():
+            reason = "ai_disabled"
+            return False
+        aid = int(account.id)
+        settings = await static_reply_settings(db, aid)
+        skip = settings.skip_reason(incoming)
+        if skip:
+            reason = skip
+            return False
+
+        # Release the read connection before doing Redis and Telegram I/O.
+        await db.commit()
+        dedupe_key = redis_keys.autoresponder_message(aid, int(event.chat_id), int(event.message.id))
+        if not await redis.set(dedupe_key, "1", nx=True, ex=_MESSAGE_DEDUPE_TTL):
+            reason = "duplicate"
             return True
-    async with session_factory() as check_db:
-        fresh = await check_db.get(Account, aid)
-        settings = {row.key: row.value for row in (await check_db.scalars(query)).all()}
-    if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled or settings != values:
-        await redis.delete(dedupe_key)
-        return False
-    try:
-        await event.client.send_message(
-            int(event.chat_id), response[:4096], reply_to=int(event.message.id)
-        )
-    except Exception:
-        # Do not auto-retry a possibly accepted message; operator can inspect logs.
-        logging.exception("Static autoresponder failed: account=%s chat=%s", aid, event.chat_id)
-    return True
+
+        if settings.cooldown:
+            cooldown_key = redis_keys.autoresponder_cooldown(aid, sender_id)
+            if not await redis.set(cooldown_key, "1", nx=True, ex=settings.cooldown):
+                reason = "cooldown"
+                if trace is not None:
+                    wait = await cooldown_remaining(redis, cooldown_key)
+                return True
+        async with session_factory() as check_db:
+            fresh = await check_db.get(Account, aid)
+            latest = await static_reply_settings(check_db, aid)
+        if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled or latest != settings:
+            await redis.delete(dedupe_key)
+            reason = "changed"
+            return False
+        try:
+            await event.client.send_message(
+                int(event.chat_id), settings.response[:4096], reply_to=int(event.message.id)
+            )
+            reason = "sent"
+        except Exception as exc:
+            # Do not retry an ambiguous Telegram result, nor log the request body.
+            reason = "send_error"
+            logging.error("Static autoresponder failed: account=%s error=%s", aid, type(exc).__name__)
+        return True
+    finally:
+        if trace is not None:
+            trace.set(reason, route="static", wait=wait)

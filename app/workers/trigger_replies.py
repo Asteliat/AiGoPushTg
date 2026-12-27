@@ -12,7 +12,16 @@ from app.services.ai_responses import generate_response
 from app.services.notifications import replies_configured
 from app.storage.models import TriggerEvent
 from app.workers import redis_keys
-from app.workers.send_policy import matching_trigger, reply_allowed
+from app.workers.send_policy import cooldown_remaining, matching_trigger, reply_allowed
+
+
+async def _notify(worker, text: str, category: str) -> bool:
+    """A notification failure cannot undo a confirmed Telegram send."""
+    try:
+        return bool(await worker.send_log(text, category=category))
+    except Exception as exc:
+        logging.warning("Trigger notification unavailable: %s", type(exc).__name__)
+        return False
 
 
 async def process_trigger_message(
@@ -27,6 +36,7 @@ async def process_trigger_message(
     generate=generate_response,
     send_allowed=reply_allowed,
     session_factory=None,
+    trace=None,
 ) -> bool:
     """Handle one matching trigger before the ordinary mention/DM/proactive reply flow."""
     if not event.is_group and not event.is_private:
@@ -35,12 +45,23 @@ async def process_trigger_message(
     mode = account.reply_mode
     expected_agent_id = int(account.ai_agent_id or 0)
     account_name = account.display_name
-    selected = await matching_trigger(db, aid, incoming)
-    if selected is None:
-        return False
-    if mode == "manual" and not await replies_configured(db):
-        logging.warning("No destination configured for manual trigger replies, account=%s", aid)
-        return True
+    selected = None
+
+    def outcome(reason, wait=None):
+        if trace is not None:
+            trace.set(reason, route="trigger", rule_id=selected.rule_id if selected else None, wait=wait)
+
+    try:
+        selected = await matching_trigger(db, aid, incoming)
+        if selected is None:
+            return False
+        if mode == "manual" and not await replies_configured(db):
+            logging.warning("No destination configured for manual trigger replies, account=%s", aid)
+            outcome("queue_error")
+            return True
+    except Exception:
+        outcome("storage_error")
+        raise
     matched_term = selected.term
 
     async def still_allowed():
@@ -62,13 +83,15 @@ async def process_trigger_message(
     db.add(record)
     try:
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        logging.info(
-            "Duplicate trigger message ignored: account=%s chat=%s message=%s",
-            aid, event.chat_id, event.message.id,
-        )
+        # A foreign-key error if a rule was deleted is not a duplicate message.
+        duplicate = getattr(exc.orig, "sqlstate", None) in (None, "23505")
+        outcome("duplicate" if duplicate else "storage_error")
         return True
+    except Exception:
+        outcome("storage_error")
+        raise
 
     lock_key = redis_keys.trigger_lock(aid)
     lock_token = secrets.token_urlsafe(18)
@@ -79,29 +102,24 @@ async def process_trigger_message(
             await asyncio.sleep(0.5)
             locked = bool(await worker.redis.set(lock_key, lock_token, nx=True, ex=3600))
     except Exception as exc:
+        outcome("storage_error")
         record.status = "failed"
-        record.error = f"Redis lock error: {type(exc).__name__}: {str(exc)[:400]}"
+        record.error = type(exc).__name__
         await db.commit()
-        logging.exception("Could not acquire trigger lock for account %s", aid)
+        logging.warning("Could not acquire trigger lock for account %s", aid)
         return True
 
-    release_script = redis_keys.CAS_DELETE
+    details = f"Аккаунт: {account_name} (#{aid})\nЧат: {label}\nТриггер: {matched_term}"
+    reason = "storage_error"
+    wait = None
     try:
-        trigger_cooldown_key = redis_keys.trigger_cooldown(aid, selected.rule_id)
-        message_cooldown_key = redis_keys.trigger_message_cooldown(aid)
-        cooldown_keys = []
-        if int(selected.cooldown_seconds or 0) > 0:
-            cooldown_keys.append(trigger_cooldown_key)
-        # The account-wide message cooldown is checked for every trigger;
-        # whichever trigger started it must block all other trigger replies too.
-        cooldown_keys.append(message_cooldown_key)
-        if cooldown_keys and await worker.redis.exists(*cooldown_keys):
+        timers = selected.cooldowns(aid)
+        if await worker.redis.exists(*timers):
+            reason = "cooldown"
+            if trace is not None:
+                wait = await cooldown_remaining(worker.redis, *timers)
             record.status = "skipped_cooldown"
             await db.commit()
-            logging.info(
-                "Trigger cooldown active: account=%s trigger=%s chat=%s",
-                aid, selected.rule_id, event.chat_id,
-            )
             return True
 
         instructions = (
@@ -114,9 +132,11 @@ async def process_trigger_message(
         )
         # A queued trigger may already be obsolete before contacting the provider.
         if not await still_allowed():
+            reason = "changed"
             record.status = "cancelled"
             await db.commit()
             return True
+        reason = "generation_error"
         draft = await generate(
             db,
             incoming_text=incoming,
@@ -127,15 +147,16 @@ async def process_trigger_message(
             trigger_mode=True,
         )
 
+        reason = "storage_error"
         if not await still_allowed():
+            reason = "changed"
             record.status = "cancelled"
             await db.commit()
             return True
-        sent = False
         if mode == "automatic":
             try:
                 await event.reply(draft.proposed_text)
-                sent = True
+                reason = "sent"
                 record.status = "sent"
             except FloodWaitError as exc:
                 wait_seconds = max(1, int(getattr(exc, "seconds", 1))) + 1
@@ -143,68 +164,69 @@ async def process_trigger_message(
                 if await still_allowed():
                     try:
                         await event.reply(draft.proposed_text)
-                        sent = True
+                        reason = "sent"
                         record.status = "sent"
                     except Exception as retry_exc:
+                        reason = "send_error"
                         record.status = "failed"
-                        record.error = f"{type(retry_exc).__name__}: {str(retry_exc)[:500]}"
+                        record.error = type(retry_exc).__name__
                 else:
+                    reason = "changed"
                     record.status = "cancelled"
             except Exception as exc:
+                reason = "send_error"
                 record.status = "failed"
-                record.error = f"{type(exc).__name__}: {str(exc)[:500]}"
+                record.error = type(exc).__name__
         else:
-            record.status = "prepared"
+            queued = await _notify(
+                worker,
+                f"🎯 Ответ по триггеру подготовлен\n{details}\n"
+                f"Входящее: {incoming[:700]}\nОтвет ИИ: {draft.proposed_text[:1300]}\n"
+                "Ручной режим: сообщение в чат не отправлено.",
+                "replies",
+            )
+            reason = "prepared" if queued else "queue_error"
+            record.status = "prepared" if queued else "failed"
+            if not queued:
+                record.error = "queue_error"
 
         await db.commit()
         if record.status in {"sent", "prepared"}:
-            for key, seconds in (
-                (trigger_cooldown_key, selected.cooldown_seconds),
-                (message_cooldown_key, selected.message_cooldown_seconds),
-            ):
+            for key, seconds in timers.items():
                 if seconds > 0:
                     try:
                         await worker.redis.set(key, "1", ex=seconds)
                     except Exception:
-                        logging.exception("Could not save trigger cooldown, account=%s", aid)
-        if sent:
-            text = (
-                f"🎯 Ответ по триггеру отправлен\nАккаунт: {account_name} (#{aid})\n"
-                f"Чат: {label}\nТриггер: {matched_term}\nОтвет: {draft.proposed_text[:1500]}"
+                        logging.warning("Could not save trigger cooldown, account=%s", aid)
+        if reason == "sent":
+            await _notify(
+                worker,
+                f"🎯 Ответ по триггеру отправлен\n{details}\nОтвет: {draft.proposed_text[:1500]}",
+                "replies",
             )
-            await worker.send_log(text, category="replies")
-        elif mode != "automatic":
-            await worker.send_log(
-                f"🎯 Ответ по триггеру подготовлен\nАккаунт: {account_name} (#{aid})\n"
-                f"Чат: {label}\nТриггер: {matched_term}\n"
-                f"Входящее: {incoming[:700]}\nОтвет ИИ: {draft.proposed_text[:1300]}\n"
-                "Ручной режим: сообщение в чат не отправлено.",
-                category="replies",
-            )
-        else:
-            await worker.send_log(
-                f"⚠️ Не удалось отправить ответ по триггеру\nАккаунт: {account_name} (#{aid})\n"
-                f"Чат: {label}\nТриггер: {matched_term}\nОшибка: {record.error or 'Настройки изменились во время генерации.'}",
-                category="errors",
+        elif reason == "send_error":
+            await _notify(
+                worker,
+                f"⚠️ Не удалось отправить ответ по триггеру\n{details}\nОшибка: {record.error}",
+                "errors",
             )
         return True
     except Exception as exc:
+        if reason not in {"storage_error", "generation_error"}:
+            # A failed status update must not turn a sent reply into a retry.
+            raise
         record.status = "failed"
-        record.error = f"{type(exc).__name__}: {str(exc)[:700]}"
+        record.error = type(exc).__name__
         await db.commit()
         logging.warning(
-            "Trigger response failed for account %s, trigger %s: %s",
-            aid, selected.rule_id, exc,
+            "Trigger response failed: account=%s trigger=%s error=%s",
+            aid, selected.rule_id, record.error,
         )
-        await worker.send_log(
-            f"⚠️ Ошибка ответа по триггеру\nАккаунт: {account.display_name} (#{aid})\n"
-            f"Чат: {label}\nТриггер: {matched_term}\n"
-            f"Ошибка: {type(exc).__name__}: {str(exc)[:700]}",
-            category="errors",
-        )
+        await _notify(worker, f"⚠️ Ошибка ответа по триггеру\n{details}\n{record.error}", "errors")
         return True
     finally:
         try:
-            await worker.redis.eval(release_script, 1, lock_key, lock_token)
+            await worker.redis.eval(redis_keys.CAS_DELETE, 1, lock_key, lock_token)
         except Exception:
-            logging.exception("Could not release trigger lock for account %s", aid)
+            logging.warning("Could not release trigger lock for account %s", aid)
+        outcome(reason, wait)

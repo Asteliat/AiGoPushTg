@@ -276,6 +276,15 @@ class ChannelDecision(BaseModel):
         return self
 
 
+def channel_agent_error(agent: AIAgent | None) -> str | None:
+    """Check the same provider prerequisites for both previews and actual requests."""
+    if not agent or not agent.enabled or not read_api_key(agent).strip():
+        return "Назначенный ИИ-агент выключен или не настроен."
+    if not (agent.base_url or "").strip() or not (agent.model or "").strip():
+        return "У ИИ-агента не заполнены Base URL или модель."
+    return None
+
+
 async def analyze_channel_post(
     session: AsyncSession,
     *,
@@ -291,10 +300,8 @@ async def analyze_channel_post(
     if not account.ai_enabled:
         raise AIUnavailableError("ИИ для аккаунта выключен.")
     agent = await session.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-    if not agent or not agent.enabled or not read_api_key(agent).strip():
-        raise AIUnavailableError("Назначенный ИИ-агент выключен или не настроен.")
-    if not agent.base_url.strip() or not agent.model.strip():
-        raise AIUnavailableError("У ИИ-агента не заполнены Base URL или модель.")
+    if error := channel_agent_error(agent):
+        raise AIUnavailableError(error)
 
     existing = await session.scalar(select(ChannelAnalysis).where(
         ChannelAnalysis.account_id == account.id,

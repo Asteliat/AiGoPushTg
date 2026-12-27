@@ -10,6 +10,7 @@ from __future__ import annotations
 from app.bot import navigation
 from app.bot.screens import (  # noqa: F401  (importing registers handlers)
     start,
+    diagnostics,
     tools,
     profile,
     triggers,
@@ -58,6 +59,11 @@ register("acc:list:", accounts.acc_list)
 register("acc:status:", accounts.acc_status, r"(?:work|training|idle)(?::[0-9]+)?")
 register("acc:add", login.acc_add)
 register("acc:view:", account_card.acc_view)
+register("diag:journal:", diagnostics.journal, r"[0-9]+:[0-9]+")
+register("diag:sim:", diagnostics.simulator)
+register("diag:chats:", diagnostics.targets, r"[0-9]+:[0-9]+")
+register("diag:channels:", diagnostics.targets, r"[0-9]+:[0-9]+")
+register("diag:group:", diagnostics.group_mode, r"[0-9]+:[0-9]+")
 register("acc:menu:ai:", account_menus.acc_ai_menu)
 register("acc:agents:", account_controls.acc_agents)
 register("acc:personas:", account_controls.acc_personas)
