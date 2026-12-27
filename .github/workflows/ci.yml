@@ -2,8 +2,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # Also run the same checks for stacked pull requests.
   pull_request:
-    branches: [main]
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -42,7 +42,7 @@ jobs:
         run: docker compose --env-file .env.example config --quiet
       - run: ruff check app tests scripts/check_services.py migrations/versions/0002_operator_controls.py --select F,E9
       - run: pytest -q
-      - name: Migrate a fresh database twice and check the schema
+      - name: Check fresh migrations, reply simulation and Redis journal
         run: |
           python -m app.storage.migrate
           python -m app.storage.migrate

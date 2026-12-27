@@ -94,8 +94,12 @@ async def test_retry_budget_counts_actual_requests(monkeypatch):
             return AsyncOpenAI(http_client=http, **kwargs)
 
         monkeypatch.setattr(provider, "AsyncOpenAI", client)
+        # Count actual HTTP requests, independently of wall-clock delays and cold SDK imports.
+        monkeypatch.setattr(provider, "_retry_delay", lambda exc, attempt: 0)
+        agent = _agent()
+        agent.timeout_seconds = 30
         with pytest.raises(provider.AIUnavailableError):
             await provider.generate_reply(
-                agent=_agent(), incoming_text="Тест", style_instructions="", examples=[]
+                agent=agent, incoming_text="Тест", style_instructions="", examples=[]
             )
-    assert 1 <= len(calls) <= 3, f"Один черновик при HTTP 503 вызвал {len(calls)} запросов"
+    assert len(calls) == 3, f"Один черновик при HTTP 503 вызвал {len(calls)} запросов"
