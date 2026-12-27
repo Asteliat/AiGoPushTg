@@ -411,6 +411,18 @@ cd captcha-solver && cargo test
 CI (`.github/workflows/ci.yml`) прогоняет эти же проверки на каждый push в `main` и на каждый pull request,
 включая повторное обновление схемы, восстановление тестового дампа PostgreSQL, конкуренцию за уведомление, симуляцию в транзакции только для чтения и проверку журнала и блокировок в Redis. Зафиксированные версии обновляются командой `uv pip compile pyproject.toml --python-version 3.12 --universal --extra dev --no-annotate --no-header -o constraints.txt --upgrade`.
 
+### Проверка панели в браузере
+
+Дополнительно можно прогнать сценарий от входа до отката версии через настоящие маршруты FastAPI. Тест использует SQLite в памяти и тестовую очередь. Все сетевые запросы браузера перехватываются локально.
+
+```bash
+python -m pip install playwright
+python -m playwright install chromium
+python -m pytest -q scripts/check_panel_browser.py
+```
+
+Переменная `PANEL_TEST_BROWSER` позволяет указать путь к уже установленному Chromium или Edge и пропустить установку браузера.
+
 ### Миграции базы данных
 
 Схема применяется командой `python -m app.storage.migrate` (её же запускает сервис `migrate` в Compose):

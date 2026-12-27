@@ -241,11 +241,16 @@ function cases() {
   return list.map((c, i) => {
     const [kind, binding] = $('.target', c).value.split(':'),
       moment = $('.moment', c).value
+    const incoming = kind === 'channel' ? '' : $('.incoming', c).value.trim()
+    if (kind !== 'channel' && !incoming) {
+      $('.incoming', c).focus()
+      throw Error('Введите вымышленное сообщение для примера №' + (i + 1) + ' или выберите набор.')
+    }
     return {
       name: $('.caseName', c).value.trim() || 'Пример ' + (i + 1),
       kind,
       binding_id: Number(binding),
-      incoming: kind === 'channel' ? '' : $('.incoming', c).value.trim(),
+      incoming,
       reply_to_me: !$('.check', c).hidden && $('.reply', c).checked,
       at: moment ? moment + 'Z' : null,
     }
@@ -325,6 +330,7 @@ export async function policyAction(act, value, el, refresh) {
       ...choice,
       ...(act === 'preview' ? {} : suite ? { suite_id: suite } : { cases: cases() }),
     })
+    if (!el.isConnected || url !== accountPath()) return
     if (data.revision !== state.config.revision)
       throw Error('Настройки изменились. Обновите страницу раздела и сравните ещё раз.')
     state.preview = data
@@ -338,7 +344,10 @@ export async function policyAction(act, value, el, refresh) {
   }
   if (act === 'apply') {
     const { after, revision } = state.preview
+    const suite = $('#suite')?.value
     await api(url + '/apply', { patch: after, revision, confirm: true })
+    if (url !== accountPath() || !el.isConnected || !modal.open) return
+    if (suite) state.reuseSuite = { aid: state.aid, id: suite }
     modal.close()
     notify('Настройки применены')
     return refresh()
@@ -349,8 +358,7 @@ export async function policyAction(act, value, el, refresh) {
     act === 'dropTemplate' ||
     act === 'createTemplate'
   ) {
-    const isSuite = act.endsWith('Suite'),
-      saving = act.startsWith('create')
+    const saving = act.startsWith('create')
     const name = $('#name')?.value.trim()
     if (saving && !name) throw Error('Укажите название.')
     const selected = $('#source').value

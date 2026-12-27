@@ -173,6 +173,16 @@ async function refresh(catalog) {
     const html = await content(cur, n)
     if (n !== screen) return
     $('#view').innerHTML = html
+    const reuse = state.reuseSuite
+    state.reuseSuite = null
+    if (
+      cur === 'sim' &&
+      reuse?.aid === state.aid &&
+      state.config.suites.some((s) => s.id === Number(reuse.id))
+    ) {
+      $('#suite').value = reuse.id
+      policyChange($('#suite'))
+    }
     if (state.restore && $('#source')) {
       $('#source').value = state.restore
       policyChange($('#source'))
