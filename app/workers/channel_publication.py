@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 
 PUBLICATION_STATUS_TEXT: dict[str, str] = {
     "published": "Комментарий опубликован ответом на исходную публикацию.",
@@ -29,3 +30,32 @@ def first_defined(*values: object) -> object:
         if value is not None:
             return value
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelSetting:
+    """Overrides, in the same order used to choose the effective value."""
+
+    channel: int | None
+    agent: int | None
+    account: int
+
+    @property
+    def value(self) -> int:
+        return max(0, int(first_defined(self.channel, self.agent, self.account) or 0))
+
+
+def channel_probability(account, agent, channel) -> ChannelSetting:
+    return ChannelSetting(
+        channel.reply_probability_override,
+        agent.channel_reply_probability_override,
+        account.channel_reply_probability,
+    )
+
+
+def channel_cooldown(account, agent, channel) -> ChannelSetting:
+    return ChannelSetting(
+        channel.reply_cooldown_seconds_override,
+        agent.channel_reply_cooldown_seconds_override,
+        account.channel_reply_cooldown_seconds,
+    )
