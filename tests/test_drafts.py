@@ -194,6 +194,33 @@ async def test_pause_between_telegram_read_and_send(panel):
     client.send_message.assert_not_awaited()
 
 
+@pytest.mark.parametrize("kind", ["chat", "trigger", "channel"])
+@pytest.mark.parametrize("action", ["approve", "regenerate"])
+async def test_manual_drafts_require_explicit_reapproval_after_quiet_hours(panel, monkeypatch, kind, action):
+    from tests.test_reply_schedule import closed
+
+    worker = await setup_worker(trigger=kind == "trigger", channel=kind == "channel")
+    generate = AsyncMock()
+    monkeypatch.setattr(dispatcher, "generate_response", generate)
+    monkeypatch.setattr(dispatcher, "generate_channel_decision", generate)
+    await act(action)
+    async with ui.SessionFactory() as db:
+        (await db.get(Account, 1)).schedule = closed()
+        await db.commit()
+    assert await dispatch(worker)
+    generate.assert_not_awaited()
+    worker.clients[1].send_message.assert_not_awaited()
+    async with ui.SessionFactory() as db:
+        item = await get_draft(db, 1)
+        assert item["status"] == "pending" and "Нерабочее время" in item["error"]
+        (await db.get(Account, 1)).schedule = None
+        await db.commit()
+    assert not await dispatch(worker)
+    await act("approve", item["version"])
+    assert await dispatch(worker)
+    worker.clients[1].send_message.assert_awaited_once()
+
+
 async def test_rejected_draft_cannot_be_recreated_by_redelivery(panel):
     worker = await setup_worker()
     await act("reject")

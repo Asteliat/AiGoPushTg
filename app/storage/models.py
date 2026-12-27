@@ -5,6 +5,7 @@ from sqlalchemy import (
     BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
     UniqueConstraint,
 )
+from sqlalchemy import JSON, event, inspect, select
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.db import Base
@@ -25,6 +26,8 @@ class Account(Base):
     proxy_config_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     manual_pause: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
+    schedule: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    policy_revision: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     connection_status: Mapped[str] = mapped_column(String(20), default="disconnected", server_default="disconnected", nullable=False)
     persona_style_override: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     reply_mode: Mapped[str] = mapped_column(String(20), default="manual", server_default="manual", nullable=False)
@@ -487,4 +490,58 @@ Index(
     OutboxNotification.created_at,
 )
 Index("ix_automation_recipients_task_id", AutomationTaskRecipient.task_id)
+
+
+# Only these operational settings may travel between accounts or enter history.
+POLICY_FIELDS = (
+    "schedule", "reply_mode", "channel_reply_mode", "channel_chat_replies_enabled",
+    "reply_cooldown_seconds_override", "channel_reply_cooldown_seconds",
+    "channel_reply_probability", "channel_wait_seconds", "channel_min_comments",
+    "channel_insufficient_action",
+)
+
+
+class PolicyVersion(Base):
+    __tablename__ = "account_policy_versions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    settings: Mapped[dict] = mapped_column(JSON)
+    source: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PolicyTemplate(Base):
+    __tablename__ = "account_policy_templates"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(60), unique=True)
+    settings: Mapped[dict] = mapped_column(JSON)
+
+
+class ScenarioSuite(Base):
+    __tablename__ = "account_scenario_suites"
+    __table_args__ = (UniqueConstraint("account_id", "name", name="uq_scenario_suite_name"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(60))
+    case_count: Mapped[int] = mapped_column(Integer)
+    cases: Mapped[list[dict]] = mapped_column(JSON)
+
+
+@event.listens_for(Account, "before_update")
+def _remember_previous_policy(mapper, connection, account):
+    """Include changes from existing bot screens, in the same transaction as the update."""
+    attrs = inspect(account).attrs
+    if not any(attrs[k].history.has_changes() for k in POLICY_FIELDS):
+        return
+    cols = Account.__table__.c
+    prior = connection.execute(
+        select(cols.policy_revision, *(cols[k] for k in POLICY_FIELDS))
+        .where(cols.id == account.id).with_for_update()
+    ).mappings().one()
+    connection.execute(PolicyVersion.__table__.insert().values(
+        account_id=account.id,
+        settings={k: prior[k] for k in POLICY_FIELDS},
+        source=account.__dict__.pop("_policy_source", "settings"),
+    ))
+    account.policy_revision = prior["policy_revision"] + 1
 

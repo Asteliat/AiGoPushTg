@@ -15,6 +15,7 @@ from app.services.drafts import (
     VISIBLE, analysis_for, as_utc, chat_binding, fingerprint, finish, transition, valid_text,
 )
 from app.services.reply_diagnostics import DecisionTrace, record_decision
+from app.services.schedule import schedule_open
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, ReplyDraft, utcnow
 from app.workers import redis_keys
@@ -32,6 +33,10 @@ class Changed(Exception):
     """The original incoming update or its permissions no longer match."""
 
 
+class OutsideSchedule(Exception):
+    """A closed shift requires a new operator action, never a delayed send."""
+
+
 async def _policy(db, row):
     account = await db.get(Account, row.account_id)
     if (
@@ -40,6 +45,8 @@ async def _policy(db, row):
         or as_utc(row.expires_at) <= utcnow() or not await global_ai_enabled(db)
     ):
         raise Changed
+    if not schedule_open(account):
+        raise OutsideSchedule
     agent = await db.get(AIAgent, account.ai_agent_id)
     if not agent or not agent.enabled:
         raise Changed
@@ -194,6 +201,8 @@ async def _perform(worker, factory, job):
                 await db.commit()
         return
 
+    # A shift boundary or a binding change can occur during Telegram and lease checks.
+    await _owns_session(worker, client, account)
     async with factory() as db:
         row = await _owned(db, job)
         if not row:
@@ -201,7 +210,6 @@ async def _perform(worker, factory, job):
         account, agent, binding, _ = await _policy(db, row)
         if not valid_text(row.text) or row.text != job.text:
             raise Changed
-        await _owns_session(worker, client, account)
         if row.kind == "channel":
             seconds = channel_cooldown(account, agent, binding).value
             if seconds and not await worker.redis.set(
@@ -212,6 +220,12 @@ async def _perform(worker, factory, job):
                 return
         if as_utc(row.expires_at) <= utcnow():
             raise Changed
+        # A Redis round trip or cooldown reservation may cross a shift boundary.
+        latest = await db.get(Account, row.account_id, populate_existing=True)
+        if not latest or not latest.enabled or latest.manual_pause or not latest.ai_enabled:
+            raise Changed
+        if not schedule_open(latest):
+            raise OutsideSchedule
         # A committed 'sending' is a one-way barrier. Even cancellation, worker death
         # and a lost COMMIT acknowledgement must never result in a second send.
         transition(row, "sending")
@@ -253,6 +267,12 @@ async def dispatch_one(worker, *, session_factory=SessionFactory):
     try:
         async with asyncio.timeout(240):
             await _perform(worker, session_factory, job)
+    except OutsideSchedule:
+        await _record(session_factory, job, "pending", error="Нерабочее время. Подтвердите заново в рабочие часы.")
+        await record_decision(
+            worker.redis, job.account_id, job.chat_id, job.message_id,
+            DecisionTrace("outside_schedule", route=job.kind),
+        )
     except Changed:
         await _record(session_factory, job, "cancelled", error="Настройки, привязка или исходное сообщение изменились.")
         await record_decision(worker.redis, job.account_id, job.chat_id, job.message_id,

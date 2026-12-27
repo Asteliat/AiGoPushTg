@@ -103,6 +103,7 @@ async def _account_card(account_id: int):
             ("🔎 Почему не ответил?", f"diag:journal:{account.id}:0"),
             ("🧪 Симулятор", f"diag:sim:{account.id}"),
         ],
+        [("🕒 Расписание, шаблоны и версии", f"policy:home:{account.id}")],
         [
             ("🎯 Триггеры", f"trigger:account:{account.id}"),
             ("✉️ Написать", f"acc:sendmessage:{account.id}"),
