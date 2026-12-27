@@ -243,6 +243,8 @@ async def test_channel_ai_retries_image_request_as_text_on_content_type_error(mo
     )
     result = await request_channel_analysis_completion(
         object(),
+        agent_id=1,
+        account_id=2,
         model="llama-text-model",
         prompt="system",
         user_content=multimodal,

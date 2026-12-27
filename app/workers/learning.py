@@ -62,7 +62,7 @@ async def finalize_learning_buffer(*, redis, send_log, aid: int, key: str, sampl
                 continue
         samples = sorted(unique.values(), key=lambda item: item.get("date", ""))
         summary = await summarize_chat_context(
-            agent=agent, messages=samples, before_request=verify
+            agent=agent, account_id=aid, messages=samples, before_request=verify
         ) if samples else None
         applied = await _finish(aid, key, summary)
         status = "Сводка сохранена." if summary else "Нет подходящих сообщений."

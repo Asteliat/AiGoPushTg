@@ -1,5 +1,6 @@
 import asyncio
 from openai import AsyncOpenAI
+from app.services.budgets import metered_request
 from app.services.secrets import read_api_key
 from app.storage.models import AIAgent
 
@@ -22,7 +23,9 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
         return 2 ** attempt
 
 
-async def chat_completion_with_retry(client, *, before_request=None, **kwargs):
+async def chat_completion_with_retry(
+    client, *, agent_id: int, account_id: int | None, purpose: str, before_request=None, **kwargs
+):
     """Own the whole retry budget. All SDK clients are created with max_retries=0."""
     timeout = getattr(client, "timeout", 45)
     async with asyncio.timeout(timeout if isinstance(timeout, (float, int)) else 45):
@@ -31,7 +34,10 @@ async def chat_completion_with_retry(client, *, before_request=None, **kwargs):
                 async with _requests:
                     if before_request is not None:
                         await before_request()
-                    return await client.chat.completions.create(**kwargs)
+                    return await metered_request(
+                        client.chat.completions.create, agent_id=agent_id,
+                        account_id=account_id, purpose=purpose, **kwargs,
+                    )
             except Exception as exc:
                 status = getattr(exc, "status_code", None)
                 transient = (
@@ -51,7 +57,7 @@ TRIGGER_CONTEXT_POLICY = (
 )
 
 
-async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructions: str, examples: list[tuple[str, str]], proactive: bool = False, conversation_context: str = "", trigger_mode: bool = False) -> str:
+async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructions: str, examples: list[tuple[str, str]], proactive: bool = False, conversation_context: str = "", trigger_mode: bool = False, account_id: int | None = None) -> str:
     if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
     if not agent.base_url.strip() or not agent.model.strip():
@@ -69,6 +75,8 @@ async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructio
         user_prompt += incoming_text[:8000]
     try:
         response = await chat_completion_with_retry(client,
+            agent_id=agent.id, account_id=account_id,
+            purpose="comparison" if account_id is None else "trigger" if trigger_mode else "chat",
             model=agent.model, temperature=0.7,
             messages=[
                 {"role": "system", "content": ("Ты участник живого группового чата. Решение о том, отвечать ли на это сообщение, уже принято настройкой вероятности до вызова ИИ. Твоя задача — всегда подготовить короткий, содержательный ответ именно на последнее сообщение с учётом контекста. Никогда не возвращай [[SKIP]], не отказывайся от ответа и не оценивай, стоит ли вступать в разговор. Если сообщение не содержит вопроса, отреагируй коротко и естественно по его теме; не выдумывай факты. Не помогай со спамом, преследованием или скоординированным обманом. Не копируй персональные данные. Стиль: " + ((style_instructions or "кратко, уважительно и естественно")[:8000]) + "\nПримеры:\n" + sample) if proactive else ("Составь черновик ответа. Не выдумывай факты, не помогай со спамом, преследованием или скоординированным обманом. Не копируй персональные данные. Стиль: " + (style_instructions or "кратко, уважительно и естественно")[:8000] + ("\n\n" + TRIGGER_CONTEXT_POLICY if trigger_mode else "") + "\nПримеры:\n" + sample)},
@@ -85,7 +93,9 @@ async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructio
     return result.strip()
 
 
-async def summarize_chat_context(*, agent: AIAgent, messages: list[dict], before_request=None) -> str:
+async def summarize_chat_context(
+    *, agent: AIAgent, account_id: int, messages: list[dict], before_request=None,
+) -> str:
     """Create a compact, non-verbatim context summary from temporary chat samples."""
     if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
@@ -113,6 +123,7 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict], before
             if not batch:
                 continue
             response = await chat_completion_with_retry(client, before_request=before_request,
+                agent_id=agent.id, account_id=account_id, purpose="chat_summary",
                 model=agent.model,
                 temperature=0.2,
                 max_tokens=450,
@@ -137,6 +148,7 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict], before
         if not summaries:
             raise AIUnavailableError("ИИ не смог подготовить сводку по выбранным сообщениям.")
         response = await chat_completion_with_retry(client, before_request=before_request,
+            agent_id=agent.id, account_id=account_id, purpose="chat_summary",
             model=agent.model,
             temperature=0.2,
             max_tokens=700,

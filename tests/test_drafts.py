@@ -275,6 +275,35 @@ async def test_queue_expires_and_hides_content_even_before_cleanup(panel):
         assert row.status == "expired" and not row.text and not row.source
 
 
+@pytest.mark.parametrize("purpose", ["chat", "trigger", "channel_analysis"])
+async def test_regeneration_routes_through_budget_gate(panel, monkeypatch, purpose):
+    from app.ai import provider
+    from app.services import channels
+    from app.services.budgets import BudgetExceeded
+
+    channel = purpose == "channel_analysis"
+    worker = await setup_worker(trigger=purpose == "trigger", channel=channel)
+    async with ui.SessionFactory() as db:
+        (await db.get(AIAgent, 1)).api_key = "fixture"
+        await db.commit()
+    model = AsyncMock()
+    monkeypatch.setattr(provider, "AsyncOpenAI", lambda **kwargs: model)
+    monkeypatch.setattr(channels, "AsyncOpenAI", lambda **kwargs: model)
+    monkeypatch.setattr(dispatcher, "fetch_discussion_comments", AsyncMock(return_value=([], "")))
+    gate = AsyncMock(side_effect=BudgetExceeded("limit"))
+    monkeypatch.setattr(provider, "metered_request", gate)
+    await act("regenerate")
+    assert await dispatch(worker)
+    gate.assert_awaited_once()
+    args = gate.await_args.kwargs
+    assert args["account_id"] == args["agent_id"] == 1 and args["purpose"] == purpose
+    model.chat.completions.create.assert_not_awaited()
+    worker.clients[1].send_message.assert_not_awaited()
+    async with ui.SessionFactory() as db:
+        item = await get_draft(db, 1)
+        assert item["text"] == ANSWER and item["status"] == "pending" and item["error"]
+
+
 async def test_panel_edit_cancel_stale_buttons_and_approval(panel):
     worker = await setup_worker()
     await panel.press(ui.HOME, "draft:view:1", "draft:edit:1:1", NAV_CANCEL)
