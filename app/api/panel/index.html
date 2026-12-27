@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AiGoPush · Панель</title>
+    <link rel="icon" href="/ui/mark.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/ui/style.css" />
+    <script type="module" src="/ui/app.js"></script>
+  </head>
+  <body>
+    <div class="login" id="auth">
+      <section class="welcome">
+        <div class="brand"><img src="/ui/mark.svg" alt="" />AiGoPush<span>TG</span></div>
+        <div class="orb"></div>
+        <div>
+          <h1>Команда агентов.<br />Единая панель.</h1>
+          <p>Проверяйте ответы, тестируйте правила<br />и управляйте расходами в одном месте.</p>
+        </div>
+      </section>
+      <section class="entry">
+        <form id="login">
+          <img src="/ui/mark.svg" width="48" alt="AiGoPush" />
+          <h1>Вход в панель</h1>
+          <p>Используйте ключ <code>PANEL_SECRET_KEY</code> своей установки AiGoPush.</p>
+          <label
+            >Ключ доступа<input
+              type="password"
+              id="secret"
+              placeholder="Введите ключ"
+              autocomplete="off"
+              required
+          /></label>
+          <button class="btn primary" type="submit">Войти в рабочее пространство</button>
+          <p class="dangerText" role="alert" id="autherror"></p>
+          <small>Ключ хранится в памяти вкладки до выхода или перезагрузки страницы.</small>
+        </form>
+      </section>
+    </div>
+    <div id="workspace" hidden>
+      <aside id="side"></aside>
+      <button id="veil" aria-label="Закрыть меню" data-act="menu"></button>
+      <div class="workspace">
+        <header id="bar"></header>
+        <main id="view" tabindex="-1"></main>
+      </div>
+    </div>
+    <dialog id="modal"></dialog>
+    <div id="notice" role="status" hidden></div>
+  </body>
+</html>

@@ -24,3 +24,6 @@ target-version = "py312"
 # live next to it and would otherwise break setuptools' flat-layout discovery.
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.api" = ["panel/*"]

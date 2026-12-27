@@ -22,6 +22,15 @@ CAS_EXPIRE = (
 )
 
 WORKER_HEARTBEAT = f"aigopushtg:worker:last_seen:{socket.gethostname()}"
+COMPARISON_QUEUE = "aigopushtg:compare:queue"
+
+
+def comparison_job(job_id: str) -> str:
+    return f"aigopushtg:compare:job:{job_id}"
+
+
+def comparison_request(request_id: str) -> str:
+    return f"aigopushtg:compare:request:{request_id}"
 
 
 def reply_decisions(account_id: int) -> str:
