@@ -1,13 +1,40 @@
 """Smoke checks against the disposable PostgreSQL and Redis instances in CI."""
 import asyncio
 import os
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.storage.db import engine
+from app.services.notifications import _claim, cancel_destination
+from app.storage.db import SessionFactory, engine
+from app.storage.models import AppSetting, OutboxNotification
 from app.workers.redis_keys import CAS_DELETE, CAS_EXPIRE
+
+
+async def check_outbox():
+    """Two dispatchers must not take the same row, even across a restart."""
+    async with SessionFactory() as setup:
+        await setup.merge(AppSetting(key="log_chat_ids_replies", value="42"))
+        row = OutboxNotification(category="replies", chat_id=42, text="synthetic draft")
+        setup.add(row)
+        await setup.commit()
+    now = datetime.now(timezone.utc)
+    async with SessionFactory() as first, SessionFactory() as other:
+        await first.get(OutboxNotification, row.id, with_for_update=True)
+        async with asyncio.timeout(5):
+            assert await _claim(other, now) is None
+        await first.rollback()
+        claimed = await _claim(other, now)
+        assert claimed[0] == row.id and claimed[-1] == 1
+    async with SessionFactory() as restarted:
+        assert await _claim(restarted, now) is None
+        await cancel_destination(restarted, "replies", 42, None)
+        await restarted.commit()
+    async with SessionFactory() as verify:
+        cancelled = await verify.get(OutboxNotification, row.id)
+        assert cancelled.status == "cancelled" and cancelled.text == ""
 
 
 async def main():
@@ -19,6 +46,7 @@ async def main():
             await db.execute(text("SELECT learning_chat_ids FROM accounts LIMIT 0"))
             await db.execute(text("SELECT publication_context FROM channel_analyses LIMIT 0"))
             assert await db.scalar(text("SELECT value FROM app_settings WHERE key = 'ai_global_enabled'")) == "false"
+        await check_outbox()
     finally:
         await engine.dispose()
 

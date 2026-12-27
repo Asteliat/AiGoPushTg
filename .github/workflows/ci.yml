@@ -31,8 +31,8 @@ jobs:
     env:
       DATABASE_URL: postgresql+asyncpg://aigopushtg:ci-password@localhost:5432/aigopushtg
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -40,7 +40,7 @@ jobs:
       - run: pip install -c constraints.txt -e ".[dev]"
       - name: Validate Compose with example environment
         run: docker compose --env-file .env.example config --quiet
-      - run: ruff check app tests --select F,E9
+      - run: ruff check app tests scripts/check_services.py migrations/versions/0002_operator_controls.py --select F,E9
       - run: pytest -q
       - name: Migrate a fresh database twice and check the schema
         run: |
@@ -63,15 +63,44 @@ jobs:
           python -m app.storage.migrate
           test "$(psql -d legacy_ci -Atc "SELECT value FROM app_settings WHERE key = 'dm_reply_probability'")" = 33
           psql -v ON_ERROR_STOP=1 -d legacy_ci -c "SELECT activated_at FROM channel_bindings LIMIT 0"
+      - name: Restore a populated 0001 dump and migrate saved drafts safely
+        env:
+          PGHOST: localhost
+          PGUSER: aigopushtg
+          PGPASSWORD: ci-password
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          DATABASE_URL: postgresql+asyncpg://aigopushtg:ci-password@localhost:5432/baseline_ci
+        run: |
+          createdb baseline_ci
+          alembic upgrade 0001_baseline
+          psql -v ON_ERROR_STOP=1 -d baseline_ci <<'SQL'
+          INSERT INTO accounts (telegram_user_id, display_name, session_path, manual_pause,
+            learning_status, learning_prompt, created_at)
+            VALUES (101, 'demo', '/data/sessions/demo.session', true, 'training', 'saved', now());
+          INSERT INTO channel_analyses (account_id, channel_id, channel_title, post_id,
+            post_text, comments_summary, on_topic, suggested_response, comments_count,
+            publication_status, created_at)
+            SELECT id, 42, 'demo', 1, 'post', '', true, 'draft', 0, 'approved', now() FROM accounts;
+          SQL
+          createdb restored_ci
+          docker exec "$PG_CONTAINER" pg_dump -U "$PGUSER" -Fc baseline_ci > "$RUNNER_TEMP/fixture.dump"
+          docker exec -i "$PG_CONTAINER" pg_restore -U "$PGUSER" --exit-on-error -d restored_ci < "$RUNNER_TEMP/fixture.dump"
+          export DATABASE_URL="${DATABASE_URL%/*}/restored_ci"
+          python -m app.storage.migrate
+          python -m app.storage.migrate
+          test "$(psql -d restored_ci -Atc "SELECT count(*) FROM accounts a
+            JOIN channel_analyses c ON a.id = c.account_id WHERE a.manual_pause
+            AND a.session_path = '/data/sessions/demo.session' AND a.learning_prompt = 'saved'
+            AND a.learning_status = 'idle' AND c.publication_status = 'needs_review'")" = 1
   captcha-solver:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: captcha-solver
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Fetch the OCR model

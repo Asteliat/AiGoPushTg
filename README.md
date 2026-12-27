@@ -296,7 +296,7 @@ cd captcha-solver && cargo test
 ```
 
 CI (`.github/workflows/ci.yml`) прогоняет эти же проверки на каждый push и pull request в `main`,
-включая повторное обновление схемы на PostgreSQL и проверку блокировок на Redis. Зафиксированные версии обновляются командой `uv pip compile pyproject.toml --python-version 3.12 --universal --extra dev --no-annotate --no-header -o constraints.txt --upgrade`.
+включая повторное обновление схемы, восстановление тестового дампа PostgreSQL, конкуренцию за уведомление и проверку блокировок на Redis. Зафиксированные версии обновляются командой `uv pip compile pyproject.toml --python-version 3.12 --universal --extra dev --no-annotate --no-header -o constraints.txt --upgrade`.
 
 ### Миграции базы данных
 
