@@ -49,6 +49,6 @@ def schedule_open(account, now: datetime | None = None) -> bool:
         return True
     try:
         return Schedule.model_validate(raw).allows(now or datetime.now(timezone.utc))
-    except ValueError:
+    except (ValueError, OverflowError):
         # A bad legacy value or missing zone data must never enable automatic sends.
         return False

@@ -5,9 +5,11 @@ from app.storage.models import Account, ChannelBinding, ChatBinding
 from app.workers.channel_simulation import simulate_channel
 from app.workers.redis_keys import reply_cooldown
 from app.workers.reply_rules import (
+    KEY_NOTICE,
     account_block,
     agent_configured,
     ai_access,
+    has_encrypted_key,
     ordinary_route,
     ordinary_rules,
 )
@@ -24,11 +26,40 @@ async def simulate(
     binding_id: int,
     incoming: str = "",
     reply_to_me: bool = False,
+    encrypted_present_only: bool = False,
+    at=None,
 ) -> str:
     """The target always comes from a binding owned by this account, never the input."""
     account = await db.get(Account, aid)
     if not account:
         return "Аккаунт удалён. Вернитесь к списку аккаунтов."
+    return await simulate_snapshot(
+        db,
+        redis,
+        account,
+        kind=kind,
+        binding_id=binding_id,
+        incoming=incoming,
+        reply_to_me=reply_to_me,
+        at=at,
+        encrypted_present_only=encrypted_present_only,
+    )
+
+
+async def simulate_snapshot(
+    db,
+    redis,
+    account,
+    *,
+    kind: str,
+    binding_id: int,
+    incoming: str = "",
+    reply_to_me: bool = False,
+    encrypted_present_only: bool = False,
+    at=None,
+) -> str:
+    """Run the same checks for a loaded account or a read-only candidate snapshot."""
+    aid = account.id
     if kind == "private" and binding_id == 0:
         binding = None
     elif kind in {"channel", "chat"}:
@@ -38,11 +69,13 @@ async def simulate(
     else:
         return "Выберите сценарий заново."
 
-    blocked = account_block(account)
+    blocked = account_block(account, now=at)
     if blocked:
         return "⏸ Обработка остановлена. " + REASONS[blocked]
     if kind == "channel":
-        return await simulate_channel(db, redis, account, binding)
+        return await simulate_channel(
+            db, redis, account, binding, encrypted_present_only=encrypted_present_only
+        )
     if len(incoming) > 4096 or not incoming.strip():
         return "Для проверки нужен текст от 1 до 4096 символов."
     incoming = incoming.strip()
@@ -60,7 +93,9 @@ async def simulate(
         return "⏸ Ответ не запланирован. " + REASONS[reason]
     mode = "ручной" if account.reply_mode == "manual" else "автоматический"
     header = f"Режим — {mode} · агент #{agent.id}"
-    configured = agent_configured(agent)
+    configured = agent_configured(agent, encrypted_present_only=encrypted_present_only)
+    if encrypted_present_only and has_encrypted_key(agent):
+        header += "\n" + KEY_NOTICE
     trigger = await simulate_trigger(db, redis, account, incoming, configured=configured)
     if trigger is not None:
         return f"{header}\n{trigger}"

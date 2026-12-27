@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import load_only
 
 from app.services.schedule import Schedule, schedule_open
+from app.services.policy_scenarios import compare_cases, validate_cases
 from app.storage.models import (
     POLICY_FIELDS,
     Account,
@@ -158,8 +159,48 @@ async def delete_template(db, template_id: int) -> None:
     await db.delete(template)
 
 
+async def save_suite(db, aid: int, name: str, cases: list[dict], *, confirm: bool) -> int:
+    """Only save explicit examples approved for storage, never simulator history."""
+    if confirm is not True:
+        raise ValueError("Подтвердите, что примеры вымышлены и их можно сохранить.")
+    await _account(db, aid)
+    validated = await validate_cases(db, aid, cases)
+    return await _save_named(
+        db,
+        ScenarioSuite(
+            account_id=aid,
+            name=_name(name),
+            case_count=len(validated),
+            cases=[case.model_dump() for case in validated],
+        ),
+    )
+
+
+async def _suite(db, aid: int, suite_id: int, *, lock=False):
+    query = select(ScenarioSuite).where(
+        ScenarioSuite.id == suite_id, ScenarioSuite.account_id == aid
+    )
+    suite = await db.scalar(query.with_for_update() if lock else query)
+    if not suite:
+        raise ValueError("Набор не найден у этого аккаунта.")
+    return suite
+
+
+async def delete_suite(db, aid: int, suite_id: int) -> None:
+    await db.delete(await _suite(db, aid, suite_id, lock=True))
+
+
 async def preview_policy(
-    db, redis, aid: int, *, patch=None, template_id=None, version_id=None
+    db,
+    redis,
+    aid: int,
+    *,
+    patch=None,
+    template_id=None,
+    version_id=None,
+    cases=None,
+    suite_id=None,
+    encrypted_present_only=False,
 ) -> dict:
     """Compare one candidate with current values without ever dirtying the ORM row."""
     account = await _account(db, aid)
@@ -179,12 +220,28 @@ async def preview_policy(
     if patch is not None and not isinstance(patch, dict):
         raise ValueError("Нужен объект настроек.")
     after = _validate(before | (patch or {}))
+    if suite_id is not None:
+        if cases:
+            raise ValueError("Выберите сохранённый набор или передайте новые примеры.")
+        cases = (await _suite(db, aid, suite_id)).cases
+    results = []
+    if cases is not None and cases != []:
+        checked = await validate_cases(db, aid, cases)
+        results = await compare_cases(
+            db,
+            redis,
+            account,
+            before,
+            after,
+            checked,
+            encrypted_present_only=encrypted_present_only,
+        )
     return {
         "revision": _revision(account, before),
         "before": before,
         "after": after,
         "changes": {k: [before[k], after[k]] for k in before if before[k] != after[k]},
-        "results": [],
+        "results": results,
     }
 
 

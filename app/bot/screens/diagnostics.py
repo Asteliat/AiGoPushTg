@@ -111,6 +111,7 @@ async def simulator(c: CallbackQuery):
                 [("💬 Чаты и личные сообщения", f"diag:chats:{aid}:0")],
                 [("📡 Новый пост канала", f"diag:channels:{aid}:0")],
                 [("✉️ ЛС без привязки", f"diag:input:{aid}:0:private")],
+                [("🔎 Сравнить изменения до и после", f"policy:home:{aid}")],
             ]
         ),
     )
