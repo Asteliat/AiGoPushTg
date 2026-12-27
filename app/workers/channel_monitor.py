@@ -29,6 +29,7 @@ from app.services.channels import (
 )
 from app.services.ai_responses import global_ai_enabled
 from app.services.drafts import fingerprint, new_draft, save_draft
+from app.services.schedule import schedule_open
 from app.services.learning_access import authorized_agent
 from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.storage.db import SessionFactory
@@ -239,6 +240,13 @@ class ChannelMonitor:
                         post_token, POST_LOCK_TTL,
                     ):
                         return None
+                    # The schedule may have changed while waiting for Redis.
+                    latest = await db.get(Account, self.account_id, populate_existing=True)
+                    if not latest or not schedule_open(latest):
+                        trace.set("outside_schedule")
+                        current.publication_status = "skipped_policy"
+                        await db.commit()
+                        return current.publication_status
                     current.publication_status = "publishing"
                     current.discussion_group_id = group_peer_id
                     await db.commit()
@@ -367,6 +375,11 @@ class ChannelMonitor:
             if not account.enabled or account.manual_pause:
                 if not recovering:
                     trace.set("paused" if account.manual_pause else "disabled")
+                return
+            # Recovery must not turn a deliberately quiet interval into a backlog.
+            if not schedule_open(account) or (post_date and not schedule_open(account, as_utc(post_date))):
+                if not recovering:
+                    trace.set("outside_schedule")
                 return
             if not account.ai_enabled or not await global_ai_enabled(db):
                 if not recovering:
@@ -811,6 +824,14 @@ class ChannelMonitor:
                 reply_requested = channel_reply_probability_passes(probability)
 
                 image_data_uri = await self.download_post_image_data_uri(post_message)
+                latest = await db.get(Account, self.account_id, populate_existing=True)
+                if not latest or not schedule_open(latest):
+                    await self.update_state(
+                        channel_id, post_id, status="done", next_retry_at=None,
+                        last_error="outside reply schedule",
+                    )
+                    trace.set("outside_schedule")
+                    return
                 result = await analyze_channel_post(
                     db, account=account, channel=binding, post_id=post_id,
                     post_text=stored_post_text, comments=comments[:10],
@@ -889,7 +910,7 @@ class ChannelMonitor:
                 )
                 if publication_status is None:
                     return
-            if reason := _PUBLICATION_REASONS.get(publication_status):
+            if not trace.reason and (reason := _PUBLICATION_REASONS.get(publication_status)):
                 # A retry may reuse a stored analysis. The current draw then says
                 # nothing about the original probability or model's decision.
                 trace.set(reason, probability=None if claim.was_retry else probability)
@@ -1221,7 +1242,7 @@ class ChannelMonitor:
                 )
             await db.commit()
 
-    async def _recover_due(self, binding, entity, now):
+    async def _recover_due(self, binding, entity, now, account=None):
         """The durable retry queue is independent of Telegram's recent-history window."""
         async with SessionFactory() as db:
             due_rows = (await db.execute(select(
@@ -1246,6 +1267,8 @@ class ChannelMonitor:
             if not message or not has_channel_post_content(message.message, message):
                 continue
             recovering = not due[int(message.id)]
+            if account and not schedule_open(account, as_utc(message.date)):
+                continue
             if not post_is_current(
                 message.date, binding.activated_at or binding.created_at, now, recovering=recovering
             ):
@@ -1256,7 +1279,7 @@ class ChannelMonitor:
             )
         await self._retire_expired_posts(binding, expired, now)
 
-    async def _recover_recent(self, binding, entity, now):
+    async def _recover_recent(self, binding, entity, now, account=None):
         """Only discover unseen posts. Already queued work goes through _recover_due."""
         candidates = {}
         async for message in self.client.iter_messages(entity, limit=RECOVERY_SCAN_LIMIT):
@@ -1266,6 +1289,8 @@ class ChannelMonitor:
                 # Telegram history is newest first.
                 if message.date:
                     break
+                continue
+            if account and not schedule_open(account, as_utc(message.date)):
                 continue
             if has_channel_post_content(message.message, message):
                 candidates[int(message.id)] = message
@@ -1357,11 +1382,11 @@ class ChannelMonitor:
             self.spawn(self.poll_published_comment_replies(binding, entity))
         if new_posts:
             now = _utcnow()
-            await self._recover_due(binding, entity, now)
+            await self._recover_due(binding, entity, now, account)
             if not binding.discussion_group_id:
                 await self._discover_discussion(binding, entity)
             if len(self.pending_posts) < MAX_PENDING_POSTS:
-                await self._recover_recent(binding, entity, now)
+                await self._recover_recent(binding, entity, now, account)
 
     async def _start_pending_channel_learning(self) -> None:
         """Start the style collector for channels whose learning is queued."""
@@ -1388,7 +1413,7 @@ class ChannelMonitor:
                     account = await db.get(Account, self.account_id)
                     bindings = []
                     if (
-                        account and account.enabled and not account.manual_pause
+                        account and account.enabled and not account.manual_pause and schedule_open(account)
                         and account.ai_enabled and account.ai_agent_id and await global_ai_enabled(db)
                     ):
                         has_threads = select(ChannelAnalysis.id).where(

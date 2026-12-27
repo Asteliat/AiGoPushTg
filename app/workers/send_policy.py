@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from sqlalchemy import or_, select
 
 from app.services.ai_responses import global_ai_enabled
+from app.services.schedule import schedule_open
 from app.services.channels import effective_channel_chat_replies_enabled
 from app.services.triggers import select_matching_trigger
 from app.storage.db import SessionFactory
@@ -133,6 +134,7 @@ async def reply_allowed(
             not account
             or not account.enabled
             or account.manual_pause
+            or not schedule_open(account)
             or not account.ai_enabled
             or expected_mode not in {"manual", "automatic"}
             or account.reply_mode != expected_mode

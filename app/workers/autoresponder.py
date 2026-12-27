@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 
 from sqlalchemy import select
+from app.services.schedule import schedule_open
 
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AppSetting
@@ -77,6 +78,9 @@ async def process_static_autoresponder(
             reason = "ai_disabled"
             return False
         aid = int(account.id)
+        if not schedule_open(account):
+            reason = "outside_schedule"
+            return False
         settings = await static_reply_settings(db, aid)
         skip = settings.skip_reason(incoming)
         if skip:
@@ -100,7 +104,7 @@ async def process_static_autoresponder(
         async with session_factory() as check_db:
             fresh = await check_db.get(Account, aid)
             latest = await static_reply_settings(check_db, aid)
-        if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled or latest != settings:
+        if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled or latest != settings or not schedule_open(fresh):
             await redis.delete(dedupe_key)
             reason = "changed"
             return False

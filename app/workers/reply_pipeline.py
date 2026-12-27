@@ -16,6 +16,7 @@ from telethon.errors import FloodWaitError
 from app.ai.provider import AIUnavailableError, NoReplyNeeded
 from app.services.ai_responses import generate_response, passes_reply_probability
 from app.services.drafts import chat_binding, fingerprint, new_draft, reviewed, save_draft
+from app.services.schedule import schedule_open
 from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.services.challenge_monitor import extract_button_labels, is_challenge_prompt
 from app.services.confirmation_review import review_captions
@@ -184,6 +185,11 @@ async def _process(
         if mode == "manual":
             binding = await chat_binding(db, aid, int(event.chat_id), channel_id)
             review_context = fingerprint(current, agent, binding)
+        # History, trigger matching and cooldown checks can cross a shift boundary.
+        check = await db.get(Account, aid, populate_existing=True)
+        if not check or not schedule_open(check):
+            trace.set("outside_schedule")
+            return
         try:
             draft = await generate(
                 db, incoming_text=incoming, account_id=aid, agent_id=expected_agent_id,

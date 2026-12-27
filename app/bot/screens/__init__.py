@@ -14,6 +14,7 @@ from app.bot.screens import (  # noqa: F401  (importing registers handlers)
     analytics,
     operations,
     diagnostics,
+    policies,
     tools,
     profile,
     triggers,
@@ -70,6 +71,9 @@ register("acc:add", login.acc_add)
 register("acc:view:", account_card.acc_view)
 register("diag:journal:", diagnostics.journal, r"[0-9]+:[0-9]+")
 register("diag:sim:", diagnostics.simulator)
+register("policy:home:", policies.home)
+register("policy:templates:", policies.catalog, r"[0-9]+:[0-9]+")
+register("policy:versions:", policies.catalog, r"[0-9]+:[0-9]+")
 register("diag:chats:", diagnostics.targets, r"[0-9]+:[0-9]+")
 register("diag:channels:", diagnostics.targets, r"[0-9]+:[0-9]+")
 register("diag:group:", diagnostics.group_mode, r"[0-9]+:[0-9]+")

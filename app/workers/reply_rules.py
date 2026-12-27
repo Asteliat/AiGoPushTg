@@ -11,6 +11,7 @@ from app.services.ai_responses import (
     resolve_runtime_override,
 )
 from app.services.secrets import read_api_key
+from app.services.schedule import schedule_open
 from app.storage.models import Account, AIAgent, AppSetting
 from app.workers.send_policy import chat_reply_allowed
 
@@ -28,6 +29,8 @@ def account_block(account: Account) -> str | None:
         return "disabled"
     if account.manual_pause:
         return "paused"
+    if not schedule_open(account):
+        return "outside_schedule"
     return None
 
 
