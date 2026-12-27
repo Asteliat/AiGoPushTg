@@ -107,7 +107,7 @@ async def test_preview_does_not_acquire_an_existing_lock():
     [
         "prepared",
         "sent",
-        "queue_error",
+        "notification_unavailable",
         "generation_error",
         "send_error",
         "duplicate",
@@ -118,7 +118,7 @@ async def test_preview_does_not_acquire_an_existing_lock():
 async def test_trigger_diagnostics_record_only_outcome_and_rule(monkeypatch, reason):
     mode = "automatic" if reason in {"sent", "send_error"} else "manual"
     env = Env(reply_mode=mode, allowed=reason != "changed")
-    enqueue = AsyncMock(return_value=reason != "queue_error")
+    enqueue = AsyncMock(return_value=reason != "notification_unavailable")
     monkeypatch.setattr("app.workers.state.enqueue_notification", enqueue)
     failure = RuntimeError("Конфиденциальное сообщение")
     if reason == "sent":
@@ -135,11 +135,16 @@ async def test_trigger_diagnostics_record_only_outcome_and_rule(monkeypatch, rea
 
     trace = DecisionTrace()
     assert await run_trigger(env, trace)
-    assert trace == DecisionTrace(reason=reason, route="trigger", rule_id=11)
+    expected = "prepared" if reason == "notification_unavailable" else reason
+    assert trace == DecisionTrace(reason=expected, route="trigger", rule_id=11)
     assert redis_keys.trigger_lock(1) not in env.redis.values
     assert "Конфиденциальное" not in str(env.factory.added[0].error)
-    if reason == "queue_error":
-        assert env.factory.added[0].status == "failed"
+    if reason == "notification_unavailable":
+        # Уведомление необязательно. Черновик уже в очереди на проверку.
+        assert env.factory.added[0].status == "prepared"
+        assert env.factory.added[-1].status == "pending"
+        assert env.factory.added[-1].text == env.draft_text
+        assert not env.event.replies
     if reason == "sent":
         assert len(env.event.replies) == 1
 
