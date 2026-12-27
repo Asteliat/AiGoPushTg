@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.workers.redis_keys import reply_decisions
+from app.services.analytics import count_decision
 
 MAX_EVENTS = 100
 KEEP_SECONDS = 24 * 3600
@@ -80,6 +81,7 @@ class DecisionTrace:
     wait: int | None = None
     probability: int | None = None
     roll: int | None = None
+    agent_id: int | None = None
 
     def set(self, reason: str, *, route=None, rule_id=None, wait=None, probability=None, roll=None):
         self.reason = reason
@@ -99,6 +101,7 @@ async def record_decision(redis, aid, chat_id, message_id, trace: DecisionTrace)
     try:
         if trace.reason not in REASONS or trace.route not in ROUTES:
             return
+        count_decision(aid, trace.agent_id, chat_id, trace.route, trace.reason)
         fields = {
             "route": trace.route,
             "reason": trace.reason,

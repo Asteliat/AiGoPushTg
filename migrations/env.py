@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.settings import get_settings
 from app.storage import models  # noqa: F401  (importing registers every table)
+from app.storage.metrics import DecisionHour  # noqa: F401
 from app.storage.db import Base
 
 config = context.config

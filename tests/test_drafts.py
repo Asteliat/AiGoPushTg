@@ -9,6 +9,7 @@ from telethon.tl.types import InputPeerChannel, InputPeerUser, PeerChannel
 
 from app.bot.core import NAV_BACK, NAV_CANCEL, Flow, router
 from app.bot.screens import drafts as ui
+from app.services import analytics
 from app.services.channels import publication_context
 from app.services.drafts import (
     DraftError, act_on_draft, fingerprint, get_draft, list_drafts, new_draft, save_draft,
@@ -97,7 +98,10 @@ async def dispatch(worker):
 
 
 @pytest.mark.parametrize("kind", ["chat", "trigger", "channel"])
-async def test_manual_approval_only_sends_once_on_leased_worker(panel, kind):
+async def test_manual_approval_only_sends_once_on_leased_worker(panel, kind, monkeypatch):
+    from collections import Counter
+
+    monkeypatch.setattr(analytics, "pending", Counter())
     worker = await setup_worker(trigger=kind == "trigger", channel=kind == "channel")
     sent = worker.clients[1].send_message
     assert (await act())["status"] == "queued"
@@ -117,7 +121,9 @@ async def test_manual_approval_only_sends_once_on_leased_worker(panel, kind):
         if kind == "channel":
             analysis = await db.get(ChannelAnalysis, 1)
             assert analysis.published_comment_id == 900 and analysis.publication_status == "published"
-    assert ("channel_published" if kind == "channel" else "sent") in repr(worker.redis.streams)
+    reason = "channel_published" if kind == "channel" else "sent"
+    assert reason in repr(worker.redis.streams)
+    assert sum(count for key, count in analytics.pending.items() if key[2] == 1 and key[-1] == reason) == 1
 
 
 @pytest.mark.parametrize("changed", [

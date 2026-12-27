@@ -97,6 +97,7 @@ async def _process(
         current = await db.get(Account, aid)
         if not current:
             return
+        trace.agent_id = current.ai_agent_id if current.ai_enabled else None
         blocked = account_block(current)
         if blocked:
             trace.set(blocked)

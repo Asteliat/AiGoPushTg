@@ -314,6 +314,7 @@ def page_buttons(route: str, page: int, pages: int):
 
 MAIN = kb(
     [
+        [("📊 Аналитика", "stats:7:total:0")],
         [("👤 Аккаунты", "acc:list"), ("🤖 ИИ-агенты", "agent:menu")],
         [("🎭 Персоны", "persona:menu"), ("💡 Примеры", "example:menu")],
         [("📥 Черновики", "draft:list:0:all:0")],

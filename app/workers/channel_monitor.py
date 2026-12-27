@@ -359,6 +359,7 @@ class ChannelMonitor:
             if not account or not binding:
                 # Ignore unrelated subscriptions the operator never added.
                 return
+            trace.agent_id = account.ai_agent_id if account.ai_enabled else None
             if not binding.enabled or not binding.reply_enabled:
                 if not recovering:
                     trace.set("channel_disabled")
