@@ -87,6 +87,7 @@ async def isolated_telegram_client(account):
 
 
 class Flow(StatesGroup):
+    draft_edit = State()
     agent_name = State()
     agent_url = State()
     agent_key = State()
@@ -176,6 +177,8 @@ def screen_title(text: str) -> str:
 
 def _screen_group(data: str) -> str:
     """Paging a list or cycling cards replaces the current entry."""
+    if data.startswith("draft:"):
+        return ":".join(data.split(":")[:2])
     if data.startswith("example:menu:"):
         return "example:menu"
     if data.startswith("acc:list:"):
@@ -313,6 +316,7 @@ MAIN = kb(
     [
         [("👤 Аккаунты", "acc:list"), ("🤖 ИИ-агенты", "agent:menu")],
         [("🎭 Персоны", "persona:menu"), ("💡 Примеры", "example:menu")],
+        [("📥 Черновики", "draft:list:0:all:0")],
         [("🧰 Инструменты", "tool:menu"), ("⚙️ Настройки", "nav:settings")],
     ]
 )

@@ -10,6 +10,7 @@ from __future__ import annotations
 from app.bot import navigation
 from app.bot.screens import (  # noqa: F401  (importing registers handlers)
     start,
+    drafts,
     diagnostics,
     tools,
     profile,
@@ -36,6 +37,9 @@ from app.bot.screens import (  # noqa: F401  (importing registers handlers)
 # Only read-only destinations belong here. A trailing colon accepts one ID by
 # default. Multi-part routes specify the *entire* suffix, excluding any actions.
 register = navigation.register_screen
+register("draft:list:", drafts.inbox, r"[0-9]+:(?:all|chat|trigger|channel):[0-9]+")
+register("draft:accounts:", drafts.accounts, r"(?:all|chat|trigger|channel):[0-9]+")
+register("draft:view:", drafts.view, r"[0-9]+(?::[0-9]+:[0-9]+)?")
 register("nav:settings", settings.settings_cb)
 register("captcha:settings", settings.captcha_settings)
 register("challenge:settings", settings.challenge_settings)

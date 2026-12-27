@@ -54,9 +54,9 @@ async def acc_ai_menu(c: CallbackQuery, account_id: int | None = None):
         ],
     ]
     if account.reply_mode == "manual" and has_inbox:
-        text += "\n📨 Получатели черновиков настроены"
+        text += "\n📨 Уведомления о черновиках настроены"
     if account.reply_mode == "manual" and not has_inbox:
-        text += "\n\n⚠️ Некому доставлять черновики. Укажите доверенный чат для ответов ИИ."
+        text += "\n\n📥 Черновики доступны в главном меню. Уведомления не настроены."
         rows.append([("📨 Настроить получателей", "logs:category:replies")])
     if not global_on:
         text += "\n\nДля ответов включите общий ИИ в разделе «ИИ-агенты»."

@@ -10,7 +10,6 @@ from app.services.ai_responses import (
     resolve_agent_runtime_override,
     resolve_runtime_override,
 )
-from app.services.notifications import replies_configured
 from app.services.secrets import read_api_key
 from app.storage.models import Account, AIAgent, AppSetting
 from app.workers.send_policy import chat_reply_allowed
@@ -56,8 +55,6 @@ async def ai_access(
         return ("discussion_off" if discussion else "chat_off"), None
     if account.reply_mode not in {"manual", "automatic"}:
         return "invalid_mode", None
-    if account.reply_mode == "manual" and not await replies_configured(db):
-        return "manual_route", None
     agent = await db.get(AIAgent, account.ai_agent_id)
     if not agent or not agent.enabled:
         return "agent_off", None

@@ -25,7 +25,7 @@ async def test_card_reports_automation_settings_without_exposing_credentials(mon
     assert "Общий ИИ выключен" in text
     assert "комментарии по умолчанию автоматически" in text
     assert "Test · выключен · ключ задан" in text
-    assert "Черновики остановлены" in text
+    assert "Черновики доступны в главном меню" in text
     assert "Автоответчик: приостановлен" in text
     assert "private-value" not in text and "private-response" not in text
 
@@ -34,5 +34,5 @@ async def test_card_reports_automation_settings_without_exposing_credentials(mon
     factory.objects["AppSetting", "log_chat_ids_replies"] = AppSetting(value="17")
     text, _ = await account_card._account_card(1)
     assert "ключ недоступен" in text
-    assert "Получатели черновиков настроены" in text
+    assert "Уведомления о черновиках настроены" in text
     assert "Автоответчик: включён для личных сообщений" in text

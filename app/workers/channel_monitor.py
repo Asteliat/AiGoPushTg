@@ -28,6 +28,7 @@ from app.services.channels import (
     resolve_channel_comment_policy,
 )
 from app.services.ai_responses import global_ai_enabled
+from app.services.drafts import fingerprint, new_draft, save_draft
 from app.services.learning_access import authorized_agent
 from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.storage.db import SessionFactory
@@ -210,7 +211,9 @@ class ChannelMonitor:
                         await db.commit()
                         return current.publication_status
                     if effective_channel_reply_mode(fresh, binding) != "automatic":
-                        current.publication_status = "manual"
+                        # The normal manual flow runs in process_post with the original
+                        # photo and thread context. Never adopt an older automatic job.
+                        current.publication_status = "needs_review"
                         await db.commit()
                         return current.publication_status
                     cooldown = channel_cooldown(fresh, agent, binding).value
@@ -854,8 +857,19 @@ class ChannelMonitor:
                 mode = effective_channel_reply_mode(account, binding)
                 account_name = account.display_name
                 if result.publication_status == "approved" and mode != "automatic":
+                    review = new_draft(
+                        aid=self.account_id, kind="channel", chat_id=channel_id, message_id=post_id,
+                        source=getattr(result, "post_text", None) or stored_post_text,
+                        text=result.suggested_response, context=fingerprint(account, agent, binding),
+                        peer_id=group_peer_id, reply_to=root_message_id, post_date=post_date,
+                        photo_id=getattr(getattr(post_message, "photo", None), "id", None),
+                    )
+                    result.discussion_group_id = group_peer_id
                     result.publication_status = "manual"
-                    await db.commit()
+                    result.suggested_response = ""
+                    if not await save_draft(db, review):
+                        trace.set("duplicate")
+                        return
 
                 publication_status = result.publication_status
 
@@ -889,6 +903,11 @@ class ChannelMonitor:
                 f"Вариант ответа:\n{result.suggested_response[:1800]}\n\n"
                 f"Статус: {status_text}"
             )
+            if publication_status == "manual":
+                notification = (
+                    f"📡 Подготовлен черновик комментария · аккаунт #{self.account_id}\n"
+                    "Главное меню → 📥 Черновики."
+                )
             await self.send_log(notification, category="channels")
             await self.update_state(channel_id, post_id, status="done", next_retry_at=None, last_error="")
 

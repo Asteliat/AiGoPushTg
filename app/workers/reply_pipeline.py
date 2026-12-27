@@ -15,6 +15,7 @@ from telethon.errors import FloodWaitError
 
 from app.ai.provider import AIUnavailableError, NoReplyNeeded
 from app.services.ai_responses import generate_response, passes_reply_probability
+from app.services.drafts import chat_binding, fingerprint, new_draft, reviewed, save_draft
 from app.services.reply_diagnostics import DecisionTrace, record_decision
 from app.services.challenge_monitor import extract_button_labels, is_challenge_prompt
 from app.services.confirmation_review import review_captions
@@ -118,6 +119,9 @@ async def _process(
         mode = current.reply_mode
         account_name = current.display_name
         expected_agent_id = current.ai_agent_id
+        if await reviewed(db, aid, int(event.chat_id), int(event.message.id)):
+            trace.set("duplicate")
+            return
 
         # Trigger rules take precedence over ordinary mention/DM/proactive replies.
         if not allow_unbound and await process_trigger_message(
@@ -176,6 +180,9 @@ async def _process(
                 ))
                 logging.info("Reply skipped by cooldown for account %s in chat %s", aid, event.chat_id)
                 return
+        if mode == "manual":
+            binding = await chat_binding(db, aid, int(event.chat_id), channel_id)
+            review_context = fingerprint(current, agent, binding)
         try:
             draft = await generate(
                 db, incoming_text=incoming, account_id=aid, agent_id=expected_agent_id,
@@ -246,9 +253,16 @@ async def _process(
     elif mode == "automatic":
         text = f"⚠️ Ответ не отправлен\nАккаунт: {account_name} (#{aid})\nЧат: {label}\nТекст не сохранён; повторите обработку после проверки настроек."
     else:
-        text = f"💬 Ответ подготовлен\nАккаунт: {account_name} (#{aid})\nЧат: {label}\nВходящее: {incoming[:900]}\nОтвет ИИ: {draft.proposed_text[:1400]}\nВ чат ничего не отправлено. Черновик включён в уведомление для оператора."
-    if mode == "manual":
         trace.set("queue_error")
-    queued = await worker.send_log(text, category="replies")
-    if mode == "manual" and queued:
-        trace.set("prepared")
+        async with session_factory() as db:
+            stored = await save_draft(db, new_draft(
+                aid=aid, kind="chat", chat_id=int(event.chat_id), message_id=int(event.message.id),
+                source=incoming, text=draft.proposed_text, context=review_context, channel_id=channel_id,
+                reply_to=None if proactive else int(event.message.id),
+                photo_id=getattr(getattr(event.message, "photo", None), "id", None),
+            ))
+        trace.set("prepared" if stored else "duplicate")
+        if not stored:
+            return
+        text = f"💬 Ответ подготовлен · аккаунт #{aid}\nГлавное меню → 📥 Черновики."
+    await worker.send_log(text, category="replies")

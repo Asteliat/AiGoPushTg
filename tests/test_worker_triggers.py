@@ -227,13 +227,14 @@ async def test_cooldown_timers_are_stored_after_the_reply(logs) -> None:
 
 
 @pytest.mark.asyncio
-async def test_manual_trigger_without_destination_skips_generation(logs, caplog):
+async def test_manual_trigger_without_destination_stores_private_review(logs, caplog):
     env = Env()
     del env.factory.objects["AppSetting", "log_chat_ids_replies"]
     assert await env.run()
-    assert not env.generated
-    assert not logs
-    assert "No destination" in caplog.text
+    assert env.generated
+    assert env.factory.added[-1].kind == "trigger"
+    assert env.factory.added[-1].text == env.draft_text
+    assert env.event.message.message not in repr(logs) and env.draft_text not in repr(logs)
     assert env.event.message.message not in caplog.text
 
 

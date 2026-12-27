@@ -114,7 +114,6 @@ async def test_unknown_redis_state_does_not_predict_a_send():
         "no_agent",
         "agent_off",
         "agent_setup",
-        "manual_route",
         "chat_off",
     ],
 )
@@ -122,9 +121,6 @@ async def test_actual_blockers_are_visible_to_operator(reason):
     env = configured()
     if reason == "global_off":
         env.factory.objects["AppSetting", "ai_global_enabled"].value = "false"
-    elif reason == "manual_route":
-        env.account.reply_mode = "manual"
-        env.factory.objects.pop(("AppSetting", "log_chat_ids_replies"))
     elif reason == "chat_off":
         env.factory.objects["ChatBinding", 7].enabled = False
     elif reason == "agent_off":
@@ -157,6 +153,7 @@ async def test_trigger_preempts_zero_probability_without_reserving_message(monke
 
 async def test_manual_mode_predicts_draft_without_enqueuing():
     env = configured(reply_mode="manual")
+    env.factory.objects.pop(("AppSetting", "log_chat_ids_replies"))
     result = await preview(env)
     assert "ручной" in result and "черновик" in result
     assert not env.factory.added and not env.factory.commits

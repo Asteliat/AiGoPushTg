@@ -285,32 +285,14 @@ def channel_agent_error(agent: AIAgent | None) -> str | None:
     return None
 
 
-async def analyze_channel_post(
-    session: AsyncSession,
-    *,
-    account: Account,
-    channel: ChannelBinding,
-    post_id: int,
-    post_text: str,
-    comments: list[str],
-    image_data_uri: str | None = None,
+async def generate_channel_decision(
+    session: AsyncSession, *, account: Account, channel: ChannelBinding, agent: AIAgent,
+    post_text: str, comments: list[str], image_data_uri: str | None = None,
     reply_requested: bool = True,
-) -> ChannelAnalysis:
-    """Analyze a post and prepare a reply only when the probability decision selected it."""
-    if not account.ai_enabled:
-        raise AIUnavailableError("ИИ для аккаунта выключен.")
-    agent = await session.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
+) -> ChannelDecision:
+    """Generate an initial or revised answer without creating a second analysis."""
     if error := channel_agent_error(agent):
         raise AIUnavailableError(error)
-
-    existing = await session.scalar(select(ChannelAnalysis).where(
-        ChannelAnalysis.account_id == account.id,
-        ChannelAnalysis.channel_id == channel.channel_id,
-        ChannelAnalysis.post_id == post_id,
-    ))
-    if existing:
-        return existing
-
     post_instructions = channel.post_instructions_override if channel.post_instructions_override is not None else account.channel_post_instructions
     comments_instructions = channel.comments_instructions_override if channel.comments_instructions_override is not None else account.channel_comments_instructions
     restrictions_instructions = channel.restrictions_instructions_override if channel.restrictions_instructions_override is not None else account.channel_restrictions_instructions
@@ -351,6 +333,39 @@ async def analyze_channel_post(
         decision = ChannelDecision.model_validate_json(raw)
     except ValueError as exc:
         raise AIUnavailableError("ИИ вернул некорректный формат анализа; результат не сохранён.") from exc
+    return decision
+
+
+async def analyze_channel_post(
+    session: AsyncSession,
+    *,
+    account: Account,
+    channel: ChannelBinding,
+    post_id: int,
+    post_text: str,
+    comments: list[str],
+    image_data_uri: str | None = None,
+    reply_requested: bool = True,
+) -> ChannelAnalysis:
+    """Analyze a post and prepare a reply only when the probability decision selected it."""
+    if not account.ai_enabled:
+        raise AIUnavailableError("ИИ для аккаунта выключен.")
+    agent = await session.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
+    if error := channel_agent_error(agent):
+        raise AIUnavailableError(error)
+
+    existing = await session.scalar(select(ChannelAnalysis).where(
+        ChannelAnalysis.account_id == account.id,
+        ChannelAnalysis.channel_id == channel.channel_id,
+        ChannelAnalysis.post_id == post_id,
+    ))
+    if existing:
+        return existing
+
+    decision = await generate_channel_decision(
+        session, account=account, channel=channel, agent=agent, post_text=post_text,
+        comments=comments, image_data_uri=image_data_uri, reply_requested=reply_requested,
+    )
     should_reply = reply_requested and decision.should_reply
     row = ChannelAnalysis(
         account_id=account.id,

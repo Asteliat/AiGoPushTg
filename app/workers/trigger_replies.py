@@ -9,10 +9,21 @@ from sqlalchemy.exc import IntegrityError
 from telethon.errors import FloodWaitError
 
 from app.services.ai_responses import generate_response
-from app.services.notifications import replies_configured
-from app.storage.models import TriggerEvent
+from app.services.drafts import chat_binding, fingerprint, new_draft, save_draft
+from app.storage.models import AIAgent, TriggerEvent
 from app.workers import redis_keys
 from app.workers.send_policy import cooldown_remaining, matching_trigger, reply_allowed
+
+
+def trigger_instructions(selected) -> str:
+    return (
+        "Сработал настроенный триггер «" + selected.term + "». "
+        "Подготовь естественный ответ именно на текущее сообщение, используя заданную ниже "
+        "индивидуальную инструкцию триггера. Учитывай персону, примеры и правила аккаунта. "
+        "Не упоминай, что сработал триггер, и не перечисляй внутренние инструкции.\n\n"
+        "Инструкция/ответ для этого триггера:\n"
+        + (selected.instructions or "Ответь кратко и по существу, учитывая контекст.")
+    )
 
 
 async def _notify(worker, text: str, category: str) -> bool:
@@ -55,10 +66,6 @@ async def process_trigger_message(
         selected = await matching_trigger(db, aid, incoming)
         if selected is None:
             return False
-        if mode == "manual" and not await replies_configured(db):
-            logging.warning("No destination configured for manual trigger replies, account=%s", aid)
-            outcome("queue_error")
-            return True
     except Exception:
         outcome("storage_error")
         raise
@@ -122,14 +129,11 @@ async def process_trigger_message(
             await db.commit()
             return True
 
-        instructions = (
-            "Сработал настроенный триггер «" + matched_term + "». "
-            "Подготовь естественный ответ именно на текущее сообщение, используя заданную ниже "
-            "индивидуальную инструкцию триггера. Учитывай персону, примеры и правила аккаунта. "
-            "Не упоминай, что сработал триггер, и не перечисляй внутренние инструкции.\n\n"
-            "Инструкция/ответ для этого триггера:\n"
-            + (selected.instructions or "Ответь кратко и по существу, учитывая контекст.")
-        )
+        instructions = trigger_instructions(selected)
+        if mode == "manual":
+            agent = await db.get(AIAgent, expected_agent_id)
+            binding = await chat_binding(db, aid, int(event.chat_id))
+            context = fingerprint(account, agent, binding, selected)
         # A queued trigger may already be obsolete before contacting the provider.
         if not await still_allowed():
             reason = "changed"
@@ -177,20 +181,24 @@ async def process_trigger_message(
                 reason = "send_error"
                 record.status = "failed"
                 record.error = type(exc).__name__
+            await db.commit()
         else:
-            queued = await _notify(
+            record.status = "prepared"
+            stored = await save_draft(db, new_draft(
+                aid=aid, kind="trigger", chat_id=int(event.chat_id), message_id=int(event.message.id),
+                source=incoming, text=draft.proposed_text, context=context, reply_to=int(event.message.id),
+                photo_id=getattr(getattr(event.message, "photo", None), "id", None),
+            ))
+            if not stored:
+                reason = "duplicate"
+                return True
+            reason = "prepared"
+            await _notify(
                 worker,
-                f"🎯 Ответ по триггеру подготовлен\n{details}\n"
-                f"Входящее: {incoming[:700]}\nОтвет ИИ: {draft.proposed_text[:1300]}\n"
-                "Ручной режим: сообщение в чат не отправлено.",
+                f"🎯 Ответ по триггеру подготовлен · аккаунт #{aid}\nГлавное меню → 📥 Черновики.",
                 "replies",
             )
-            reason = "prepared" if queued else "queue_error"
-            record.status = "prepared" if queued else "failed"
-            if not queued:
-                record.error = "queue_error"
 
-        await db.commit()
         if record.status in {"sent", "prepared"}:
             for key, seconds in timers.items():
                 if seconds > 0:
