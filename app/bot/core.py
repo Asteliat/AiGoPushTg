@@ -117,6 +117,7 @@ class Flow(StatesGroup):
     manual_message_target = State()
     manual_message_text = State()
     manual_message_confirm = State()
+    simulation_text = State()
     management_input = State()
     management_photo = State()
     management_story = State()
@@ -187,6 +188,9 @@ def _screen_group(data: str) -> str:
             "channel:account:",
             "chat:page:",
             "channel:page:",
+            "diag:journal:",
+            "diag:chats:",
+            "diag:channels:",
         )
     ):
         return ":".join(data.split(":")[:3])

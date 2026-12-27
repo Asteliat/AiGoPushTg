@@ -100,6 +100,10 @@ async def _account_card(account_id: int):
         ],
         [("💬 Чаты", f"chat:account:{account.id}"), ("📡 Каналы", f"channel:account:{account.id}")],
         [
+            ("🔎 Почему не ответил?", f"diag:journal:{account.id}:0"),
+            ("🧪 Симулятор", f"diag:sim:{account.id}"),
+        ],
+        [
             ("🎯 Триггеры", f"trigger:account:{account.id}"),
             ("✉️ Написать", f"acc:sendmessage:{account.id}"),
         ],
