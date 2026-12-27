@@ -6,6 +6,8 @@ from app.ai.provider import chat_completion_with_retry
 from app.services.chat_bindings import discovered_binding_values
 from app.services.notifications import _destinations
 
+pytest_plugins = ("tests.budget_fixtures",)
+
 
 def test_newly_discovered_chat_is_not_enabled():
     assert discovered_binding_values("  Example chat  ") == {
@@ -23,7 +25,7 @@ def test_notification_destinations_parse_threads_and_ignore_invalid_values():
 
 
 @pytest.mark.asyncio
-async def test_ai_provider_retries_temporary_server_errors(monkeypatch):
+async def test_ai_provider_retries_temporary_server_errors(monkeypatch, metering_db):
     class TemporaryError(Exception):
         status_code = 503
 
@@ -43,13 +45,15 @@ async def test_ai_provider_retries_temporary_server_errors(monkeypatch):
 
     monkeypatch.setattr("app.ai.provider.asyncio.sleep", no_wait)
     client = FakeClient()
-    result = await chat_completion_with_retry(client, model="test")
+    result = await chat_completion_with_retry(
+        client, model="test", messages=[], agent_id=1, account_id=2, purpose="chat"
+    )
     assert result == "ok"
     assert client.attempts == 3
 
 
 @pytest.mark.asyncio
-async def test_ai_provider_does_not_retry_permanent_errors(monkeypatch):
+async def test_ai_provider_does_not_retry_permanent_errors(monkeypatch, metering_db):
     class PermanentError(Exception):
         status_code = 400
 
@@ -68,5 +72,7 @@ async def test_ai_provider_does_not_retry_permanent_errors(monkeypatch):
     monkeypatch.setattr("app.ai.provider.asyncio.sleep", no_wait)
     client = FakeClient()
     with pytest.raises(PermanentError):
-        await chat_completion_with_retry(client, model="test")
+        await chat_completion_with_retry(
+            client, model="test", messages=[], agent_id=1, account_id=2, purpose="chat"
+        )
     assert client.attempts == 1

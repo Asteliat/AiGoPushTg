@@ -63,6 +63,7 @@ def _agents_keyboard(agents, global_on: bool, enabled_count: int, total_accounts
         for agent in agents
     ]
     buttons.append([("➕ Добавить агента", "agent:add")])
+    buttons.append([("💳 Расходы и лимиты ИИ", "budget:report:day:agent:0")])
     buttons.append(
         [("🌐 Выключить общий ИИ" if global_on else "🌐 Включить общий ИИ", "agent:global")]
     )

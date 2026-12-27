@@ -89,6 +89,7 @@ async def generate_response(session: AsyncSession, *, incoming_text: str, person
     await session.commit()
     proposed = await generate_reply(
         agent=agent,
+        account_id=account_id,
         incoming_text=incoming_text,
         style_instructions=style_instructions,
         examples=[(e.incoming_text, e.preferred_reply) for e in examples],

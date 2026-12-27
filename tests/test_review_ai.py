@@ -11,6 +11,8 @@ from openai import AsyncOpenAI
 from app.ai import provider
 from app.services import channels
 
+pytest_plugins = ("tests.budget_fixtures",)
+
 
 def test_restrictions_reach_the_model_even_with_long_instructions():
     """Оба поля короче лимита интерфейса. Запрет не должен исчезнуть из запроса."""
@@ -27,6 +29,7 @@ def test_restrictions_reach_the_model_even_with_long_instructions():
 
 def _agent():
     return SimpleNamespace(
+        id=1,
         enabled=True,
         api_key="unit-test",
         model="test-model",
@@ -80,7 +83,7 @@ async def test_null_is_not_a_comment(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_retry_budget_counts_actual_requests(monkeypatch):
+async def test_retry_budget_counts_actual_requests(monkeypatch, metering_db):
     """Проверяем предлагаемый лимит в три попытки на всех уровнях вместе."""
     calls = []
 
@@ -103,3 +106,9 @@ async def test_retry_budget_counts_actual_requests(monkeypatch):
                 agent=agent, incoming_text="Тест", style_instructions="", examples=[]
             )
     assert len(calls) == 3, f"Один черновик при HTTP 503 вызвал {len(calls)} запросов"
+    from app.services.budgets import budget_report
+
+    async with metering_db() as db:
+        report = await budget_report(db)
+    assert report["totals"]["calls"] == report["totals"]["failed"] == 3
+    assert report["accounts"][0]["id"] is None

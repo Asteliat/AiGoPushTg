@@ -163,6 +163,8 @@ def is_multimodal_content_type_error(exc: Exception) -> bool:
 async def request_channel_analysis_completion(
     client,
     *,
+    agent_id: int,
+    account_id: int,
     model: str,
     prompt: str,
     user_content: str | list[dict],
@@ -176,6 +178,7 @@ async def request_channel_analysis_completion(
     try:
         return await chat_completion_with_retry(
             client,
+            agent_id=agent_id, account_id=account_id, purpose="channel_analysis",
             model=model,
             temperature=0.3,
             max_tokens=900,
@@ -191,6 +194,7 @@ async def request_channel_analysis_completion(
         messages[1]["content"] = image_fallback_text
         return await chat_completion_with_retry(
             client,
+            agent_id=agent_id, account_id=account_id, purpose="channel_analysis",
             model=model,
             temperature=0.3,
             max_tokens=900,
@@ -319,6 +323,7 @@ async def generate_channel_decision(
         )
         result = await request_channel_analysis_completion(
             client,
+            agent_id=agent.id, account_id=account.id,
             model=agent.model,
             prompt=prompt,
             user_content=user_content,
@@ -448,6 +453,7 @@ async def learn_channel_style(client, *, account: Account, channel: ChannelBindi
             batch = samples[offset:offset + 20]
             rendered = "\n".join(f"[{x['kind']}] {x['text']}" for x in batch)
             response = await chat_completion_with_retry(ai, before_request=current_provider,
+                agent_id=agent.id, account_id=account.id, purpose="channel_summary",
                 model=agent_values["model"], temperature=0.2, max_tokens=650,
                 messages=[
                     {"role": "system", "content": (
@@ -469,6 +475,7 @@ async def learn_channel_style(client, *, account: Account, channel: ChannelBindi
         if not notes:
             raise AIUnavailableError("ИИ не смог сформировать выводы по материалам канала.")
         final = await chat_completion_with_retry(ai, before_request=current_provider,
+            agent_id=agent.id, account_id=account.id, purpose="channel_summary",
             model=agent_values["model"], temperature=0.2, max_tokens=900,
             messages=[
                 {"role": "system", "content": (

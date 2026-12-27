@@ -1,6 +1,10 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    BigInteger, Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.storage.db import Base
@@ -250,6 +254,41 @@ class TriggerEvent(Base):
     status: Mapped[str] = mapped_column(String(24), default="processing", server_default="processing", nullable=False)
     error: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class AIBudget(Base):
+    __tablename__ = "ai_budgets"
+
+    scope: Mapped[str] = mapped_column(String(12), primary_key=True)
+    target_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    daily_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    monthly_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    input_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    output_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    warned_day: Mapped[date | None] = mapped_column(Date)
+    warned_month: Mapped[date | None] = mapped_column(Date)
+
+
+class AIUsage(Base):
+    """One HTTP attempt. Deleting a profile must not reset historical spending."""
+    __tablename__ = "ai_usage"
+    __table_args__ = (
+        Index("ix_ai_usage_agent_time", "agent_id", "created_at"),
+        Index("ix_ai_usage_account_time", "account_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    agent_id: Mapped[int] = mapped_column(Integer)
+    account_id: Mapped[int | None] = mapped_column(Integer)
+    purpose: Mapped[str] = mapped_column(String(24))
+    status: Mapped[str] = mapped_column(String(12))
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger)
+    input_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    output_per_million: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(30, 12))
+    held_usd: Mapped[Decimal | None] = mapped_column(Numeric(30, 12))
 
 
 class AIAgent(Base):

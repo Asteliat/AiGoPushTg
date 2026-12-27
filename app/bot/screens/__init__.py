@@ -27,6 +27,7 @@ from app.bot.screens import (  # noqa: F401  (importing registers handlers)
     account_menus,
     learning,
     agents,
+    budgets,
     personas,
     examples,
     chats,
@@ -81,6 +82,8 @@ register("acc:learn:", learning.acc_learning_menu)
 register("acc:proxysettings:", account_network.acc_proxy_settings)
 
 register("agent:menu", agents.agents_cb)
+register(budgets.REPORT, budgets.report, budgets.REPORT_PATH)
+register("budget:view:", budgets.view, budgets.TARGET_PATH)
 register("agent:view:", agents.agent_view)
 register("agent:assignall", agents.assign_all_menu)
 register("agent:runtime:menu:", runtime.agent_runtime_menu_cb)
