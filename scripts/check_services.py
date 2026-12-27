@@ -7,10 +7,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+import httpx
 from redis.asyncio import Redis
 from sqlalchemy import text
 
-from app.services import agent_comparison
+from app.api import main as panel
+from app.services import agent_comparison, analytics
+from app.services.drafts import new_draft
 from app.services.budgets import BudgetExceeded, budget_report, metered_request, save_budget
 from app.services.notifications import _claim, cancel_destination
 from app.services.reply_diagnostics import MAX_EVENTS, DecisionTrace, journal_page, record_decision
@@ -90,6 +93,42 @@ async def check_reply_tools():
             assert "Осталось" in result and "synthetic-private-text" not in result
         assert await redis.get(timer) == "unchanged" and 0 < await redis.ttl(timer) <= 60
         assert await journal_page(redis, aid) == (page, more)
+    return aid
+
+
+async def check_panel(aid):
+    """Race real API transactions against the migrated PostgreSQL schema."""
+    await analytics.flush()
+    async with SessionFactory.begin() as db:
+        draft = new_draft(
+            aid=aid, kind="chat", chat_id=-5, message_id=801, source="synthetic input",
+            text="synthetic response", context="fixture", reply_to=801,
+        )
+        db.add(draft)
+    token = uuid4().hex
+    transport = httpx.ASGITransport(app=panel.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://ci/v1/panel/") as api:
+        with patch.object(panel.settings, "panel_secret_key", token):
+            assert (await api.get("catalog")).status_code == 401
+            api.headers["X-API-Key"] = token
+            catalog = (await api.get("catalog")).raise_for_status()
+            assert catalog.json()["draft_count"] == 1 and "synthetic input" not in catalog.text
+            report = (await api.get(f"analytics?days=7&account_id={aid}")).raise_for_status().json()
+            assert report["totals"]["sent"] == MAX_EVENTS + 1
+            base = f"accounts/{aid}"
+            request = {"patch": {"reply_mode": "manual"}}
+            view = (await api.post(base + "/preview", json=request)).raise_for_status().json()
+            assert view["changes"]["reply_mode"] == ["automatic", "manual"]
+            change = dict(patch=view["after"], revision=view["revision"], confirm=True)
+            saved = await asyncio.gather(*(api.post(base + "/apply", json=change) for _ in range(2)))
+            assert sorted(x.status_code for x in saved) == [200, 409]
+            assert (await api.get(base)).raise_for_status().json()["versions"]
+            actions = await asyncio.gather(*(
+                api.post(f"drafts/{draft.id}", json=dict(action=action, version=1, confirm=True))
+                for action in ("reject", "approve")
+            ))
+            assert sorted(x.status_code for x in actions) == [200, 409]
+
 
 
 async def check_ai_accounting():
@@ -160,7 +199,8 @@ async def main():
                 == "false"
             )
         await check_outbox()
-        await check_reply_tools()
+        aid = await check_reply_tools()
+        await check_panel(aid)
         await check_ai_accounting()
     finally:
         await engine.dispose()

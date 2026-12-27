@@ -1,4 +1,4 @@
-"""Anonymous hourly counters. No text, usernames, message or sender identifiers."""
+"""Hourly counts by account, agent and chat. No message content or message IDs."""
 
 from datetime import datetime
 

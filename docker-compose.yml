@@ -179,6 +179,7 @@ services:
       APP_ENV: ${APP_ENV:-production}
       DATABASE_URL: $DATABASE_URL
       API_SECRET_KEY: $API_SECRET_KEY
+      PANEL_SECRET_KEY: ${PANEL_SECRET_KEY:-}
       REDIS_URL: $REDIS_URL
     depends_on:
       postgres: {condition: service_healthy}
