@@ -2,8 +2,7 @@
 
 Values are stored as ``enc:v1:<fernet token>``. Rows written before encryption existed
 stay readable as plain text, so no data migration is needed: the next save encrypts
-them. Encryption needs ``PROXY_ENCRYPTION_KEY``; without it secrets are stored as plain
-text exactly as before, and the operator sees a warning in the agents screen.
+them. Encryption needs ``PROXY_ENCRYPTION_KEY``; production refuses unencrypted writes.
 """
 
 from __future__ import annotations
@@ -42,6 +41,8 @@ def encrypt_secret(value: str | None) -> str | None:
         return value
     secret = get_settings().proxy_encryption_key.strip()
     if not secret:
+        if getattr(get_settings(), "app_env", "").strip().casefold() == "production":
+            raise SecretUnavailableError("Для записи ключа нужен PROXY_ENCRYPTION_KEY.")
         return value
     token = fernet_for(secret).encrypt(value.encode("utf-8")).decode("ascii")
     return PREFIX + token

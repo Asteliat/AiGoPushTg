@@ -5,6 +5,8 @@ mistyped session key, for example, lets two workers attach the same Telegram ses
 """
 from __future__ import annotations
 
+import socket
+
 SESSION_LEASE_TTL_SECONDS = 90
 SESSION_LEASE_RENEW_SECONDS = 20
 
@@ -19,7 +21,7 @@ CAS_EXPIRE = (
     "then return redis.call('expire', KEYS[1], ARGV[2]) else return 0 end"
 )
 
-WORKER_HEARTBEAT = "aigopushtg:worker:last_seen"
+WORKER_HEARTBEAT = f"aigopushtg:worker:last_seen:{socket.gethostname()}"
 
 
 def session_lease(account_id: int) -> str:
@@ -39,11 +41,11 @@ def challenge_bot_dm(account_id: int, bot_username: str) -> str:
 
 
 def chat_memory(account_id: int, chat_id: int) -> str:
-    return f"aigopushtg:memory:{account_id}:{chat_id}:chat"
+    return f"aigopushtg:memory:v2:{account_id}:{chat_id}:chat"
 
 
 def person_memory(account_id: int, chat_id: int, sender_id: int) -> str:
-    return f"aigopushtg:memory:{account_id}:{chat_id}:person:{sender_id}"
+    return f"aigopushtg:memory:v2:{account_id}:{chat_id}:person:{sender_id}"
 
 
 def autoresponder_message(account_id: int, chat_id: int, message_id: int) -> str:

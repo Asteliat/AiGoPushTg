@@ -63,7 +63,8 @@ async def upgrade_database() -> str:
 
         await bootstrap_legacy_schema()
         # Alembic drives its own engine, so it must not run inside this event loop.
-        await asyncio.to_thread(command.stamp, config, "head")
+        await asyncio.to_thread(command.stamp, config, "0001_baseline")
+        await asyncio.to_thread(command.upgrade, config, "head")
         _logger.info("Legacy database upgraded and marked as migrated.")
     else:
         await asyncio.to_thread(command.upgrade, config, "head")
@@ -74,7 +75,7 @@ async def upgrade_database() -> str:
 
 async def main() -> None:
     cfg = get_settings()
-    cfg.validate_production()
+    cfg.validate_production("migrate")
     logging.basicConfig(level=cfg.log_level.upper())
     await upgrade_database()
 

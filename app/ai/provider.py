@@ -10,32 +10,44 @@ class NoReplyNeeded(Exception):
     """Raised when the model decides a proactive group message would be unnatural."""
     pass
 
-async def chat_completion_with_retry(client, **kwargs):
-    """Retry only transient provider failures; do not repeat permanent request errors."""
-    for attempt in range(3):
-        try:
-            return await client.chat.completions.create(**kwargs)
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            transient = (
-                status in {408, 409, 429}
-                or (isinstance(status, int) and status >= 500)
-                or type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "TimeoutError", "ConnectionError"}
-            )
-            if not transient or attempt == 2:
-                raise
-            await asyncio.sleep(min(2 ** attempt, 8))
+# One shared limit for this worker process. Include queueing and retries in the deadline.
+_requests = asyncio.Semaphore(8)
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    headers = getattr(getattr(exc, "response", None), "headers", {})
+    try:
+        return max(2 ** attempt, float(headers.get("retry-after", "0")))
+    except (TypeError, ValueError):
+        return 2 ** attempt
+
+
+async def chat_completion_with_retry(client, *, before_request=None, **kwargs):
+    """Own the whole retry budget. All SDK clients are created with max_retries=0."""
+    timeout = getattr(client, "timeout", 45)
+    async with asyncio.timeout(timeout if isinstance(timeout, (float, int)) else 45):
+        for attempt in range(3):
+            try:
+                async with _requests:
+                    if before_request is not None:
+                        await before_request()
+                    return await client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                transient = (
+                    status in {408, 409, 429}
+                    or (isinstance(status, int) and status >= 500)
+                    or isinstance(exc, (TimeoutError, ConnectionError))
+                    or type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}
+                )
+                if not transient or attempt == 2:
+                    raise
+                await asyncio.sleep(_retry_delay(exc, attempt))
+
 
 TRIGGER_CONTEXT_POLICY = (
-    "РЕЖИМ ОТВЕТА ПО ТРИГГЕРУ. Текущее сообщение — главная и единственная реплика, на которую нужно подготовить ответ. "
-    "Предыдущие сообщения того же участника из этого же чата — только вспомогательный контекст. "
-    "Используй из истории исключительно те сведения, которые относятся к теме сработавшего триггера "
-    "и помогают понять намерение, вопрос или ситуацию участника. Все остальные темы игнорируй. "
-    "Не отвечай на отдельные старые вопросы, не повторяй уже данные ответы и не воспринимай историю "
-    "как новые запросы. Если история не связана с темой триггера, не используй её. "
-    "Если история противоречит текущему сообщению, ориентируйся на текущее сообщение. "
-    "Не додумывай отсутствующие факты. Индивидуальная инструкция триггера задаёт предмет и цель ответа, "
-    "а это правило определяет только то, как использовать историю переписки. "
+    "Ответь только на текущее сообщение с учётом инструкции триггера. "
+    "Не додумывай отсутствующие факты."
 )
 
 
@@ -44,25 +56,36 @@ async def generate_reply(*, agent: AIAgent, incoming_text: str, style_instructio
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
     if not agent.base_url.strip() or not agent.model.strip():
         raise AIUnavailableError("Заполните адрес API и модель в настройках ИИ-агента.")
-    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds)
+    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds, max_retries=0)
     sample = "\n\n".join(f"Сообщение: {a}\nПредпочтительный ответ: {b}" for a, b in [(a[:700], b[:700]) for a, b in examples[:8]]) or "Примеров нет."
+    if trigger_mode:
+        user_prompt = "Текущее сообщение:\n" + incoming_text[:8000]
+    else:
+        context = conversation_context[:8000] + "\n\n" if conversation_context else ""
+        if proactive:
+            user_prompt = "Подготовь короткий ответ. Контекст предыдущих сообщений:\n" + context + "Последнее сообщение:\n"
+        else:
+            user_prompt = "Контекст предыдущей переписки (используй для связности, не раскрывай лишнее):\n" + context + "Подготовь ответ на сообщение:\n"
+        user_prompt += incoming_text[:8000]
     try:
         response = await chat_completion_with_retry(client,
             model=agent.model, temperature=0.7,
             messages=[
                 {"role": "system", "content": ("Ты участник живого группового чата. Решение о том, отвечать ли на это сообщение, уже принято настройкой вероятности до вызова ИИ. Твоя задача — всегда подготовить короткий, содержательный ответ именно на последнее сообщение с учётом контекста. Никогда не возвращай [[SKIP]], не отказывайся от ответа и не оценивай, стоит ли вступать в разговор. Если сообщение не содержит вопроса, отреагируй коротко и естественно по его теме; не выдумывай факты. Не помогай со спамом, преследованием или скоординированным обманом. Не копируй персональные данные. Стиль: " + ((style_instructions or "кратко, уважительно и естественно")[:8000]) + "\nПримеры:\n" + sample) if proactive else ("Составь черновик ответа. Не выдумывай факты, не помогай со спамом, преследованием или скоординированным обманом. Не копируй персональные данные. Стиль: " + (style_instructions or "кратко, уважительно и естественно")[:8000] + ("\n\n" + TRIGGER_CONTEXT_POLICY if trigger_mode else "") + "\nПримеры:\n" + sample)},
-                {"role": "user", "content": (("Оцени, стоит ли самому вступить в разговор. Контекст предыдущих сообщений:\n" + (conversation_context[:8000] + "\n\n" if conversation_context else "") + "Последнее сообщение:\n") if proactive else (("История предыдущих сообщений этого же участника в этом же чате (используй только как дополнительный контекст по теме триггера; не отвечай на старые вопросы):\n" + (conversation_context[:8000] + "\n\n" if conversation_context else "") + "ТЕКУЩЕЕ СООБЩЕНИЕ — подготовь ответ именно на него:\n") if trigger_mode else ("Контекст предыдущей переписки (используй для связности, не раскрывай лишнее):\n" + (conversation_context[:8000] + "\n\n" if conversation_context else "") + "Подготовь ответ на сообщение:\n"))) + incoming_text[:8000]},
+                {"role": "user", "content": user_prompt},
             ],
         )
     except Exception as exc:
         raise AIUnavailableError(f"Ошибка провайдера ИИ: {type(exc).__name__}: {str(exc)[:300]}") from exc
+    finally:
+        await client.close()
     result = response.choices[0].message.content
     if not result or not result.strip() or (proactive and result.strip() == "[[SKIP]]"):
         raise AIUnavailableError("Провайдер ИИ вернул пустой ответ.")
     return result.strip()
 
 
-async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str:
+async def summarize_chat_context(*, agent: AIAgent, messages: list[dict], before_request=None) -> str:
     """Create a compact, non-verbatim context summary from temporary chat samples."""
     if not agent.enabled or not read_api_key(agent).strip():
         raise AIUnavailableError("ИИ-агент выключен или у него не заполнен API-ключ.")
@@ -70,7 +93,7 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str
         raise AIUnavailableError("Заполните адрес API и модель в настройках ИИ-агента.")
     if not messages:
         raise AIUnavailableError("Недостаточно сообщений для обучения.")
-    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds)
+    client = AsyncOpenAI(api_key=read_api_key(agent), base_url=agent.base_url, timeout=agent.timeout_seconds, max_retries=0)
 
     def render(batch: list[dict]) -> str:
         lines = []
@@ -89,7 +112,7 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str
             batch = render(messages[offset:offset + 20])
             if not batch:
                 continue
-            response = await chat_completion_with_retry(client,
+            response = await chat_completion_with_retry(client, before_request=before_request,
                 model=agent.model,
                 temperature=0.2,
                 max_tokens=450,
@@ -113,7 +136,7 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str
                 summaries.append(part.strip()[:2500])
         if not summaries:
             raise AIUnavailableError("ИИ не смог подготовить сводку по выбранным сообщениям.")
-        response = await chat_completion_with_retry(client,
+        response = await chat_completion_with_retry(client, before_request=before_request,
             model=agent.model,
             temperature=0.2,
             max_tokens=700,
@@ -134,6 +157,8 @@ async def summarize_chat_context(*, agent: AIAgent, messages: list[dict]) -> str
         raise
     except Exception as exc:
         raise AIUnavailableError(f"Не удалось обобщить контекст: {type(exc).__name__}: {str(exc)[:220]}") from exc
+    finally:
+        await client.close()
     result = response.choices[0].message.content
     if not result or not result.strip():
         raise AIUnavailableError("Провайдер ИИ вернул пустую сводку.")

@@ -31,10 +31,15 @@ class WorkerState:
     bot: Bot | None
     clients: dict[int, TelegramClient] = field(default_factory=dict)
     tasks: dict[int, asyncio.Task] = field(default_factory=dict)
+    connection_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
+    discovery_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
+    connection_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
+    discovery_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
     watched: dict[int, dict[int, str]] = field(default_factory=dict)
     account_snapshot: dict[int, Account] = field(default_factory=dict)
     learning_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
     last_discovery: dict[int, datetime] = field(default_factory=dict)
+    discovery_after: dict[int, datetime] = field(default_factory=dict)
     reconnect_failures: dict[int, int] = field(default_factory=dict)
     reconnect_after: dict[int, datetime] = field(default_factory=dict)
     session_lease_tasks: dict[int, asyncio.Task] = field(default_factory=dict)
@@ -53,6 +58,8 @@ class WorkerState:
         """Every task this worker owns, for cancellation on shutdown."""
         tasks = [
             *self.tasks.values(),
+            *self.connection_tasks.values(),
+            *self.discovery_tasks.values(),
             *self.learning_tasks.values(),
             *self.session_lease_tasks.values(),
         ]

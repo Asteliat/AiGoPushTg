@@ -57,8 +57,8 @@ async def generate_response(session: AsyncSession, *, incoming_text: str, person
     if agent_id is None and account:
         agent_id = account.ai_agent_id
     agent = await session.get(AIAgent, agent_id) if agent_id else None
-    if agent is not None and not agent.enabled:
-        agent = None
+    if agent_id is not None and (agent is None or not agent.enabled):
+        raise RuntimeError("Выбранный ИИ-агент недоступен.")
     if agent is None:
         agent = await session.scalar(select(AIAgent).where(AIAgent.is_default.is_(True), AIAgent.enabled.is_(True)).order_by(AIAgent.id))
     if agent is None:
@@ -80,19 +80,20 @@ async def generate_response(session: AsyncSession, *, incoming_text: str, person
     style_instructions = build_reply_style_instructions(
         persona_style=persona.style_instructions if persona else "",
         account_style_override=account.persona_style_override if account else "",
-        chat_learning_prompt=account.learning_prompt if account else "",
+        chat_learning_prompt=account.learning_prompt if account and not trigger_mode else "",
         additional_instructions=additional_instructions,
     )
-    proposed = await generate_reply(agent=agent, incoming_text=incoming_text, style_instructions=style_instructions, examples=[(e.incoming_text, e.preferred_reply) for e in examples], proactive=proactive, conversation_context=conversation_context, trigger_mode=trigger_mode)
-    if account:
-        await session.refresh(account)
-        if (
-            not account.enabled
-            or account.manual_pause
-            or account.learning_status in {"training", "stopping"}
-            or not account.ai_enabled
-            or not await global_ai_enabled(session)
-        ):
-            raise RuntimeError("Работа аккаунта была остановлена во время генерации; ответ не сохранён.")
-    # Generated response is transient and is never persisted.
+    # Both worker callers use a read transaction here (trigger reservation already
+    # committed). SessionFactory has expire_on_commit=False. Return the connection
+    # before the network call. Delivery uses fresh data in workers.send_policy.
+    await session.commit()
+    proposed = await generate_reply(
+        agent=agent,
+        incoming_text=incoming_text,
+        style_instructions=style_instructions,
+        examples=[(e.incoming_text, e.preferred_reply) for e in examples],
+        proactive=proactive,
+        conversation_context=conversation_context,
+        trigger_mode=trigger_mode,
+    )
     return GeneratedResponse(proposed_text=proposed, chat_label=chat_label[:160])

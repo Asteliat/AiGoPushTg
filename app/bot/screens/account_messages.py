@@ -2,24 +2,31 @@
 
 from __future__ import annotations
 
-from app.bot.core import CANCEL
-from app.bot.core import Flow
-from app.bot.core import check_cb
-from app.bot.core import check_msg
-from app.bot.core import delete_msg
-from app.bot.core import edit
-from app.bot.core import kb
-from app.bot.core import private
-from app.bot.core import prompt_message
-from app.bot.core import router
+import secrets
+from time import monotonic
+
+from aiogram import F
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from app.bot.core import (
+    CANCEL,
+    Flow,
+    check_cb,
+    check_msg,
+    delete_msg,
+    edit,
+    edit_anchor,
+    kb,
+    private,
+    prompt_message,
+    router,
+)
 from app.storage.db import SessionFactory
 from app.storage.models import Account
 from app.telegram_gateway import management as telegram_management
-from aiogram import F
-from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery
-from aiogram.types import Message
-import html
+
+_CONFIRMATION_TTL_SECONDS = 15 * 60
 
 
 @router.callback_query(F.data.regexp(r"^acc:sendmessage:[0-9]+$"))
@@ -97,87 +104,104 @@ async def manual_message_text_received(m: Message, state: FSMContext):
             "Текст должен содержать от 1 до 4096 символов. Отправьте исправленный вариант.",
         )
         return
-    preview = data.get("manual_message_peer") or {}
-    target = data.get("manual_message_target") or ""
-    await state.update_data(manual_message_body=message_text)
-    await state.set_state(Flow.manual_message_confirm)
-    await prompt_message(
-        m,
-        state,
-        "📨 Подтвердите отправку\n\n"
-        f"Аккаунт: #{data['manual_message_account_id']}\n"
-        f"Чат: {html.escape(str(preview.get('title') or target))}\n"
-        f"Тип: {html.escape(str(preview.get('kind') or 'чат'))}\n\n"
-        f"{html.escape(message_text)}",
-        kb(
-            [
-                [
-                    (
-                        "✅ Отправить сейчас",
-                        f"acc:sendmessage:confirm:{data['manual_message_account_id']}",
-                    )
-                ],
-                [("❌ Отмена", "nav:cancel")],
-            ]
-        ),
+    preview = data.get("manual_message_peer")
+    if not preview or not preview.get("peer_id"):
+        await state.set_state(Flow.manual_message_target)
+        await prompt_message(m, state, "Выберите адресата заново.")
+        return
+    aid = data["manual_message_account_id"]
+    confirmation = f"acc:sendmessage:confirm:{aid}:{secrets.token_urlsafe(12)}"
+    keyboard = kb(
+        [
+            [("✅ Отправить сейчас", confirmation)],
+            [("❌ Отмена", "nav:cancel")],
+        ]
     )
+    header = (
+        "📨 Подтвердите отправку в течение 15 минут\n\n"
+        f"Аккаунт: #{aid}\n"
+        f"Чат: {preview['title']} · {preview['kind']}\n"
+        f"ID: {preview['peer_id']}\n\n"
+    )
+    text = header + message_text
+    sent = None
+    if len(text) > 4096:
+        # Quote a bot-owned copy so an edit of the operator's original message
+        # cannot change the visible text of this already prepared draft.
+        body = await m.answer(message_text)
+        sent = await body.reply(
+            header + "Подтвердите отправку сообщения выше.", reply_markup=keyboard
+        )
+        await delete_msg(m)
+    else:
+        await delete_msg(m)
+        if not await edit_anchor(m.bot, data, text, keyboard):
+            sent = await m.answer(text, reply_markup=keyboard)
+    await state.update_data(
+        manual_message_body=message_text,
+        manual_message_confirmation=confirmation,
+        manual_message_issued_at=monotonic(),
+        ui_chat_id=sent.chat.id if sent else data["ui_chat_id"],
+        ui_message_id=sent.message_id if sent else data["ui_message_id"],
+    )
+    await state.set_state(Flow.manual_message_confirm)
 
 
 @router.callback_query(F.data.startswith("acc:sendmessage:confirm:"))
 async def acc_send_message_confirm(c: CallbackQuery, state: FSMContext):
     if not await check_cb(c):
         return
-    aid = int(c.data.split(":")[3])
     data = await state.get_data()
+    aid = data.get("manual_message_account_id")
+    peer_id = (data.get("manual_message_peer") or {}).get("peer_id")
     if (
         await state.get_state() != Flow.manual_message_confirm.state
-        or int(data.get("manual_message_account_id") or 0) != aid
+        or c.data != data.get("manual_message_confirmation")
+        or c.message.chat.id != data.get("ui_chat_id")
+        or c.message.message_id != data.get("ui_message_id")
+        or not aid
+        or not peer_id
         or not data.get("manual_message_body")
         or not data.get("manual_message_target")
     ):
         await c.answer("Предпросмотр отправки истёк. Начните заново.", show_alert=True)
         return
-    if data.get("manual_message_sending"):
-        await c.answer("Отправка уже выполняется.", show_alert=True)
+    # The dispatcher serializes FSM updates per operator. Consume the single-use
+    # button before the first network call, even on an ambiguous send failure.
+    await state.clear()
+    issued_at = data.get("manual_message_issued_at")
+    if not isinstance(issued_at, (int, float)) or not (
+        0 <= monotonic() - issued_at < _CONFIRMATION_TTL_SECONDS
+    ):
+        await c.answer("Предпросмотр отправки истёк. Начните заново.", show_alert=True)
         return
-    await state.update_data(manual_message_sending=True)
     await c.answer("Отправляю сообщение…")
     try:
         result = await telegram_management.send_message_to_chat(
-            aid, data["manual_message_target"], data["manual_message_body"]
+            aid,
+            data["manual_message_target"],
+            data["manual_message_body"],
+            expected_peer_id=peer_id,
         )
     except telegram_management.FloodWaitError as exc:
-        await state.clear()
-        await edit(
-            c,
-            f"⏳ Telegram ограничил отправку. Повторите не раньше чем через {int(exc.seconds)} сек.",
-            kb([]),
-            answer_callback=False,
+        text = (
+            f"⏳ Telegram ограничил отправку. Повторите не раньше чем через {int(exc.seconds)} сек."
         )
-        return
+    except ValueError as exc:
+        text = f"❌ Сообщение не отправлено. {str(exc)[:300]}"
     except Exception as exc:
-        await state.update_data(manual_message_sending=False)
-        await edit(
-            c,
-            f"❌ Не удалось отправить сообщение: {type(exc).__name__}: {str(exc)[:300]}",
-            kb(
-                [
-                    [("🔁 Повторить отправку", f"acc:sendmessage:confirm:{aid}")],
-                    [("❌ Отмена", "nav:cancel")],
-                ]
-            ),
-            answer_callback=False,
+        text = (
+            f"❌ Нет подтверждения отправки ({type(exc).__name__}). "
+            "Проверьте чат перед новой попыткой."
         )
-        return
-    await state.clear()
+    else:
+        text = (
+            f"✅ Сообщение отправлено.\n\nАккаунт: #{aid}\nЧат: {result['title']}\n"
+            f"ID сообщения: {result['message_id']}"
+        )
     await edit(
         c,
-        f"✅ Сообщение отправлено.\n\nАккаунт: #{aid}\nЧат: {html.escape(result['title'])}\n"
-        f"ID сообщения: {result['message_id']}",
-        kb(
-            [
-                [("✉️ Отправить ещё", f"acc:sendmessage:{aid}")],
-            ]
-        ),
+        text,
+        kb([[("✉️ Новое сообщение", f"acc:sendmessage:{aid}")]]),
         answer_callback=False,
     )

@@ -5,7 +5,7 @@ import pytest
 
 from app.workers import account_status as account_status_module
 from app.workers import connection as connection_module
-from app.workers import state as state_module
+from app.workers import redis_keys, state as state_module
 from app.workers.connection import AccountConnector
 from app.workers.state import WorkerState
 from tests.fakes import (
@@ -75,10 +75,10 @@ def logs(monkeypatch):
 def labels(monkeypatch):
     recorded: dict[int, dict[int, str]] = {7: {10: "Чат 1"}}
 
-    async def fake_sync(client, aid, *, last_discovery, attempt=0):
+    async def fake_sync(aid):
         return recorded[aid]
 
-    monkeypatch.setattr(connection_module, "sync_account_dialogs", fake_sync)
+    monkeypatch.setattr(connection_module, "read_dialog_labels", fake_sync)
     return recorded
 
 
@@ -271,3 +271,26 @@ async def test_set_connection_status_ignores_a_missing_account(monkeypatch) -> N
     await account_status_module.set_connection_status(404, "connected")
 
     assert factory.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_lease_lost_while_connecting_cancels_inflight_client(statuses, logs, labels, monkeypatch):
+    monkeypatch.setattr(redis_keys, "SESSION_LEASE_RENEW_SECONDS", 0.01)
+    worker = make_worker()
+    client = FakeTelethonClient()
+    cancelled = asyncio.Event()
+
+    async def slow_connect():
+        worker.redis.values[redis_keys.session_lease(7)] = "other|owner"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    client.connect = slow_connect
+    connector, _, _, _ = make_connector(worker, client)
+    await asyncio.wait_for(connector.connect(make_account(7)), timeout=1)
+    assert cancelled.is_set()
+    assert not client.handlers
+    assert not worker.clients
+    assert worker.redis.values[redis_keys.session_lease(7)] == "other|owner"

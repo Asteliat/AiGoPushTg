@@ -55,6 +55,9 @@ class Env:
         self.factory = FakeSessionFactory(
             {
                 ("Account", 1): self.account,
+                ("AppSetting", "log_chat_ids_replies"): AppSetting(
+                    key="log_chat_ids_replies", value="7"
+                ),
                 ("AIAgent", 2): make_agent(),
                 ("AppSetting", "ai_global_enabled"): AppSetting(
                     key="ai_global_enabled", value="true"
@@ -73,6 +76,7 @@ class Env:
                 ),
             }
         )
+        self.factory.scalars_by_entity["ChatBinding"] = SimpleNamespace(enabled=True)
         self.redis = FakeRedis()
         self.client = FakeTelethonClient()
         self.worker = WorkerState(
@@ -105,16 +109,6 @@ class Env:
         }
         options.update(overrides)
         return await on_message(self.event, **options)
-
-
-@pytest.fixture(autouse=True)
-def sending_allowed(monkeypatch):
-    """The final send policy is tested in test_worker_send_policy; here it allows."""
-
-    async def fake_allowed(*_args, **_kwargs):
-        return True
-
-    monkeypatch.setattr(pipeline_module, "automatic_send_allowed", fake_allowed)
 
 
 @pytest.fixture
@@ -188,21 +182,22 @@ async def test_ai_disabled_hands_the_private_chat_to_the_autoresponder(
 
 
 @pytest.mark.asyncio
-async def test_training_account_only_buffers_the_message(logs) -> None:
+async def test_training_excludes_channel_discussions_from_chat_sample(logs) -> None:
     env = Env(learning_status="training")
     env.account.learning_started_at = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 
     await env.run(allow_unbound=True, forced_label="Обсуждение канала")
 
     assert env.generated == []
-    # The training buffer is keyed by the learning start timestamp.
-    assert any(key.startswith("aigopushtg:learning:1:") for key in env.redis.lists)
+    # Discussion groups were excluded from the authorized chat selection.
+    assert not any(key.startswith("aigopushtg:learning:1:") for key in env.redis.lists)
 
 
 @pytest.mark.asyncio
 async def test_mention_in_automatic_mode_sends_and_remembers_the_reply(logs) -> None:
     env = Env(reply_mode="automatic", text="привет @account1")
 
+    env.worker.cfg.chat_memory_enabled = True
     await env.run()
 
     assert env.event.replies == ["Ответ ИИ"]
@@ -247,3 +242,17 @@ async def test_button_confirmation_is_not_conversation(autoresponder_calls, ai_e
     assert env.generated == []
     assert env.event.replies == []
     assert autoresponder_calls == []
+
+@pytest.mark.asyncio
+async def test_default_replies_exclude_history_and_do_not_buffer_messages(logs, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    env = Env()
+    memory = AsyncMock(return_value="old text")
+    monkeypatch.setattr(pipeline_module, "read_conversation_context", memory)
+    await env.run(extra_context="previous comment")
+
+    assert env.generated[0]["conversation_context"] == ""
+    assert env.event.replies == ["Ответ ИИ"]
+    memory.assert_not_awaited()
+    assert not env.redis.lists

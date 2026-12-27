@@ -1,11 +1,9 @@
 from app.bot.ui import Flow, MAIN
 
 
-def test_phone_login_has_number_code_and_two_factor_states() -> None:
-    assert Flow.phone_number.state.endswith(":phone_number")
-    assert Flow.phone_code.state.endswith(":phone_code")
-    assert Flow.phone_password.state.endswith(":phone_password")
-    assert Flow.qr_password.state.endswith(":qr_password")
+def test_control_bot_has_no_telegram_credential_states() -> None:
+    for field in ("phone_number", "phone_code", "phone_password", "qr_password"):
+        assert not hasattr(Flow, field)
 
 
 def test_main_menu_has_settings_and_no_help_button() -> None:

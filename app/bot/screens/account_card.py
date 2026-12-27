@@ -12,8 +12,36 @@ from app.bot.accounts_info import (
     neighbour_account_ids,
 )
 from app.bot.core import check_cb, edit, kb, router
+from app.services.ai_responses import global_ai_enabled
+from app.services.notifications import replies_configured
+from app.services.secrets import read_api_key
 from app.storage.db import SessionFactory
-from app.storage.models import Account, AIAgent, Persona
+from app.storage.models import Account, AIAgent, AppSetting, Persona
+
+
+def _agent_label(agent: AIAgent | None) -> str:
+    if not agent:
+        return "не назначен"
+    status = "включён" if agent.enabled else "выключен"
+    key = "ключ задан" if read_api_key(agent).strip() else "⚠️ ключ недоступен"
+    if not (agent.base_url or "").strip() or not (agent.model or "").strip():
+        key += " · проверьте адрес API и модель"
+    return f"{agent.name} · {status} · {key}"
+
+
+async def _autoresponder_label(db, account: Account) -> str:
+    prefix = f"autoresponder.{account.id}."
+    enabled = await db.get(AppSetting, prefix + "enabled")
+    if not enabled or enabled.value.lower() not in {"1", "true", "yes", "on"}:
+        return "выключен"
+    response = await db.get(AppSetting, prefix + "response")
+    if not response or not response.value.strip():
+        return "нет текста ответа"
+    if not account.enabled or account.manual_pause:
+        return "настроен, аккаунт остановлен"
+    if account.ai_enabled:
+        return "приостановлен, ИИ аккаунта включён"
+    return "включён для личных сообщений"
 
 
 @router.callback_query(F.data.startswith("acc:view:"))
@@ -37,20 +65,32 @@ async def _account_card(account_id: int):
             raise LookupError(account_id)
         agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
         persona = await db.get(Persona, account.persona_id) if account.persona_id else None
+        global_on = await global_ai_enabled(db)
+        autoresponder = await _autoresponder_label(db, account)
+        drafts = ""
+        if account.reply_mode == "manual":
+            drafts = (
+                "📨 Получатели черновиков настроены\n" if await replies_configured(db)
+                else "⚠️ Черновики остановлены. Настройте получателей в «ИИ и агент».\n"
+            )
     chats, channels = await chat_and_channel_counts(account_id)
     previous_id, next_id = await neighbour_account_ids(account_id)
 
     username = f"@{account.username}" if account.username else "без username"
     ai_state = "включён" if account.ai_enabled else "выключен"
     reply_mode = "автоматически" if account.reply_mode == "automatic" else "вручную"
+    channel_mode = "автоматически" if account.channel_reply_mode == "automatic" else "вручную"
     status = connection_label(account) if account.enabled else "⚪ выключен"
     text = (
         f"👤 #{account.id} · {account.display_name}\n"
         f"{status} · {username}\n\n"
-        f"🧠 ИИ: {ai_state} · ответы: {reply_mode}\n"
-        f"🤖 Агент: {agent.name if agent else 'не назначен'}\n"
+        f"🧠 Общий ИИ {'включён' if global_on else 'выключен'} · ИИ аккаунта {ai_state}\n"
+        f"🤖 Агент: {_agent_label(agent)}\n"
         f"🎭 Персона: {persona.name if persona else 'не назначена'}\n"
-        f"💬 Активных чатов: {chats} · 📡 каналов: {channels}\n"
+        f"💬 Активных чатов: {chats} · ответы {reply_mode}\n"
+        f"{drafts}"
+        f"📡 Каналов: {channels} · комментарии по умолчанию {channel_mode}\n"
+        f"✉️ Автоответчик: {autoresponder}\n"
         f"📚 Обучение: {learning_label(account)}"
     )
     rows = [

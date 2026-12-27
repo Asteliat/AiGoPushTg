@@ -1,8 +1,12 @@
 """Durable Telegram notification outbox with bounded exponential retries."""
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+
+from app.settings import get_settings
 from aiogram import Bot
 
 from app.storage.db import SessionFactory
@@ -26,17 +30,23 @@ def _destinations(value: str) -> list[tuple[int, int | None]]:
     return result
 
 
+async def replies_configured(db) -> bool:
+    """Manual drafts are private. Never route them to the general log."""
+    row = await db.get(AppSetting, "log_chat_ids_replies")
+    return bool(row and _destinations(row.value or ""))
+
+
 async def enqueue_notification(bot: Bot | None, text: str, category: str = "main", fallback_chat_id: int = 0) -> bool:
     """Persist notification before attempting delivery. True means durably queued."""
     if bot is None:
-        return True
+        return False
     async with SessionFactory() as db:
         setting = await db.get(AppSetting, f"log_chat_ids_{category}")
         destinations = _destinations(setting.value) if setting and setting.value else []
         if setting is None and category == "main" and fallback_chat_id:
             destinations = [(fallback_chat_id, None)]
         if not destinations:
-            return True
+            return False
         for chat_id, thread_id in destinations:
             db.add(OutboxNotification(
                 category=category,
@@ -47,8 +57,57 @@ async def enqueue_notification(bot: Bot | None, text: str, category: str = "main
                 attempts=0,
             ))
         await db.commit()
-    await dispatch_pending_notifications(bot, limit=max(10, len(destinations)))
     return True
+
+
+MAX_ATTEMPTS = 8
+MESSAGE_TTL = timedelta(hours=24)
+LEASE = timedelta(minutes=2)
+
+
+async def cancel_destination(db, category: str, chat_id: int, thread_id: int | None):
+    """Cancel queued deliveries in the same transaction that removes a destination."""
+    await db.execute(
+        update(OutboxNotification)
+        .where(
+            OutboxNotification.category == category,
+            OutboxNotification.chat_id == chat_id,
+            OutboxNotification.thread_id == thread_id,
+            OutboxNotification.status.in_(("pending", "sending")),
+        )
+        .values(status="cancelled", text="", last_error="", next_retry_at=None)
+    )
+
+
+async def _claim(db, now: datetime):
+    # Reserve one message at a time so the last message never waits behind a slow batch.
+    row = await db.scalar(
+        select(OutboxNotification)
+        .where(
+            OutboxNotification.status.in_(("pending", "sending")),
+            or_(OutboxNotification.next_retry_at.is_(None), OutboxNotification.next_retry_at <= now),
+        )
+        .order_by(OutboxNotification.created_at, OutboxNotification.id)
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if row is None:
+        return None
+    setting = await db.get(AppSetting, f"log_chat_ids_{row.category}")
+    allowed = _destinations(setting.value) if setting else []
+    if not setting and row.category == "main" and get_settings().log_chat_id:
+        allowed = [(get_settings().log_chat_id, None)]
+    if (row.chat_id, row.thread_id) not in allowed or row.attempts >= MAX_ATTEMPTS:
+        row.status = "failed" if row.attempts >= MAX_ATTEMPTS else "cancelled"
+        row.text, row.last_error, row.next_retry_at = "", "", None
+        await db.commit()
+        return False
+    row.status = "sending"
+    row.attempts += 1
+    row.next_retry_at = now + LEASE
+    payload = (row.id, row.chat_id, row.thread_id, row.text, row.attempts)
+    await db.commit()
+    return payload
 
 
 async def dispatch_pending_notifications(bot: Bot | None, limit: int = 50) -> int:
@@ -56,55 +115,58 @@ async def dispatch_pending_notifications(bot: Bot | None, limit: int = 50) -> in
         return 0
     now = datetime.now(timezone.utc)
     async with SessionFactory() as db:
-        await db.execute(delete(OutboxNotification).where(
-            OutboxNotification.status == "sent",
-            OutboxNotification.sent_at < now - timedelta(days=30),
-        ))
-        rows = list((await db.scalars(
-            select(OutboxNotification)
+        await db.execute(
+            update(OutboxNotification)
             .where(
-                or_(
-                    (OutboxNotification.status == "pending") &
-                    (or_(OutboxNotification.next_retry_at.is_(None), OutboxNotification.next_retry_at <= now)),
-                    (OutboxNotification.status == "sending") &
-                    (OutboxNotification.next_retry_at <= now),
-                )
+                OutboxNotification.status.in_(("pending", "sending")),
+                OutboxNotification.created_at < now - MESSAGE_TTL,
             )
-            .order_by(OutboxNotification.created_at, OutboxNotification.id)
-            .limit(limit)
-            .with_for_update(skip_locked=True)
-        )).all())
-        payloads = []
-        for row in rows:
-            row.status = "sending"
-            row.attempts += 1
-            row.next_retry_at = now + timedelta(minutes=2)
-            payloads.append((row.id, row.chat_id, row.thread_id, row.text, row.attempts))
+            .values(status="expired", text="", last_error="", next_retry_at=None)
+        )
+        await db.execute(delete(OutboxNotification).where(
+            OutboxNotification.created_at < now - timedelta(days=30)
+        ))
         await db.commit()
 
     delivered = 0
-    for row_id, chat_id, thread_id, message_text, attempts in payloads:
+    for _ in range(limit):
+        async with SessionFactory() as db:
+            payload = await _claim(db, datetime.now(timezone.utc))
+        if payload is None:
+            break
+        if not payload:
+            continue
+        row_id, chat_id, thread_id, message_text, attempts = payload
         try:
             kwargs = {"message_thread_id": thread_id} if thread_id is not None else {}
-            await bot.send_message(chat_id, message_text, **kwargs)
-            async with SessionFactory() as db:
-                row = await db.get(OutboxNotification, row_id)
-                if row:
-                    row.status = "sent"
-                    row.sent_at = datetime.now(timezone.utc)
-                    row.next_retry_at = None
-                    row.last_error = ""
-                    await db.commit()
-            delivered += 1
+            async with asyncio.timeout(45):
+                await bot.send_message(chat_id, message_text, **kwargs)
         except Exception as exc:
-            retry_after = getattr(exc, "retry_after", None)
-            delay = int(retry_after) + 1 if retry_after else min(3600, 5 * (2 ** min(attempts - 1, 9)))
-            async with SessionFactory() as db:
-                row = await db.get(OutboxNotification, row_id)
-                if row:
-                    row.status = "pending"
-                    row.next_retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                    row.last_error = f"{type(exc).__name__}: {str(exc)[:500]}"
-                    await db.commit()
-            logging.warning("Notification %s delivery failed; retry in %ss: %s", row_id, delay, exc)
+            permanent = isinstance(exc, (TelegramBadRequest, TelegramForbiddenError))
+            failed = permanent or attempts >= MAX_ATTEMPTS
+            delay = int(getattr(exc, "retry_after", 0) or 0) + 1
+            retry_at = datetime.now(timezone.utc) + timedelta(seconds=max(delay, 5 * 2 ** (attempts - 1)))
+            values = dict(
+                status="failed" if failed else "pending",
+                next_retry_at=None if failed else retry_at,
+                last_error=type(exc).__name__,
+                text="" if failed else message_text,
+            )
+            logging.warning("Notification %s: %s (%s)", row_id, values["status"], type(exc).__name__)
+        else:
+            delivered += 1
+            values = dict(status="sent", text="", sent_at=datetime.now(timezone.utc),
+                          next_retry_at=None, last_error="")
+        async with SessionFactory() as db:
+            # A late acknowledgment must not revive a cancelled or re-claimed delivery.
+            await db.execute(
+                update(OutboxNotification)
+                .where(
+                    OutboxNotification.id == row_id,
+                    OutboxNotification.status == "sending",
+                    OutboxNotification.attempts == attempts,
+                )
+                .values(**values)
+            )
+            await db.commit()
     return delivered

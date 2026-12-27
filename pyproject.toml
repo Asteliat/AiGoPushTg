@@ -14,6 +14,7 @@ dependencies = [
 dev = ["pytest>=8.3", "pytest-asyncio>=0.25", "pytest-timeout>=2.3", "httpx>=0.28", "ruff>=0.11"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 timeout = 120
 [tool.ruff]

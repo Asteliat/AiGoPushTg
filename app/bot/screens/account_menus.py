@@ -10,6 +10,7 @@ from app.bot.accounts_info import learning_label
 from app.bot.core import check_cb, edit, kb, router
 from app.services.ai_responses import global_ai_enabled
 from app.storage.db import SessionFactory
+from app.services.notifications import replies_configured
 from app.storage.models import Account, AIAgent, Persona
 
 
@@ -27,6 +28,7 @@ async def acc_ai_menu(c: CallbackQuery, account_id: int | None = None):
         persona = await db.get(Persona, account.persona_id) if account.persona_id else None
         cooldown = account.reply_cooldown_seconds_override
         global_on = await global_ai_enabled(db)
+        has_inbox = await replies_configured(db)
     text = (
         f"🧠 ИИ и агент · {account.display_name}\n\n"
         f"Общий ИИ: {'включён' if global_on else 'выключен'}\n"
@@ -51,6 +53,11 @@ async def acc_ai_menu(c: CallbackQuery, account_id: int | None = None):
             ("⏱ Пауза ответов", f"acc:runtime:menu:{aid}"),
         ],
     ]
+    if account.reply_mode == "manual" and has_inbox:
+        text += "\n📨 Получатели черновиков настроены"
+    if account.reply_mode == "manual" and not has_inbox:
+        text += "\n\n⚠️ Некому доставлять черновики. Укажите доверенный чат для ответов ИИ."
+        rows.append([("📨 Настроить получателей", "logs:category:replies")])
     if not global_on:
         text += "\n\nДля ответов включите общий ИИ в разделе «ИИ-агенты»."
         rows.append([("🤖 ИИ-агенты", "agent:menu")])
@@ -80,8 +87,8 @@ async def acc_learn_menu(c: CallbackQuery, account_id: int | None = None):
             [
                 [
                     (
-                        "⏹ Остановить" if training else "🧠 Автообучение",
-                        f"learn:stop:{aid}" if training else f"acc:learn:{aid}",
+                        "🧠 Управление обучением" if training else "🧠 Автообучение",
+                        f"acc:learn:{aid}",
                     )
                 ],
                 [

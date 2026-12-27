@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 PROCESSING_STALE_MINUTES = 20
+MAX_RECOVERY_AGE = timedelta(hours=1)
 
 
 def as_utc(moment: datetime | None) -> datetime | None:
@@ -18,6 +19,23 @@ def as_utc(moment: datetime | None) -> datetime | None:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment
+
+
+def post_is_current(
+    message_date: datetime | None,
+    activated_at: datetime | None,
+    now: datetime,
+    *,
+    recovering: bool = False,
+) -> bool:
+    """Keep disabled intervals out of both event handling and history recovery."""
+    posted = as_utc(message_date)
+    activated = as_utc(activated_at)
+    if posted is None:
+        return not recovering and activated is None
+    if activated is not None and posted < activated:
+        return False
+    return not recovering or posted >= now - MAX_RECOVERY_AGE
 
 
 def is_stale_processing(

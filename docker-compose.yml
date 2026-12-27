@@ -11,6 +11,24 @@ x-app: &app
   build: .
   image: aigopushtg:local
 
+x-telegram-env: &telegram-env
+  APP_ENV: ${APP_ENV:-production}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: $DATABASE_URL
+  REDIS_URL: $REDIS_URL
+  DATA_DIR: /data
+  BOT_TOKEN: $BOT_TOKEN
+  ADMIN_IDS: $ADMIN_IDS
+  TELEGRAM_API_ID: $TELEGRAM_API_ID
+  TELEGRAM_API_HASH: $TELEGRAM_API_HASH
+  PROXY_ENCRYPTION_KEY: $PROXY_ENCRYPTION_KEY
+  LOG_CHAT_ID: ${LOG_CHAT_ID:-}
+  CHAT_MEMORY_ENABLED: ${CHAT_MEMORY_ENABLED:-false}
+  HISTORY_LEARNING_ENABLED: ${HISTORY_LEARNING_ENABLED:-false}
+  CAPTCHA_SOLVER_URL: ${CAPTCHA_SOLVER_URL:-}
+  CAPTCHA_SOLVER_TIMEOUT: ${CAPTCHA_SOLVER_TIMEOUT:-8}
+  CAPTCHA_MIN_CONFIDENCE: ${CAPTCHA_MIN_CONFIDENCE:-0.55}
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -59,8 +77,8 @@ services:
   migrate:
     <<: *app
     command: ["python", "-m", "app.storage.migrate"]
-    env_file: .env
     environment:
+      APP_ENV: ${APP_ENV:-production}
       DATABASE_URL: $DATABASE_URL
     depends_on:
       postgres: {condition: service_healthy}
@@ -76,7 +94,6 @@ services:
       PGDATABASE: aigopushtg
     volumes:
       - ./backups:/backups
-      - app_data:/data:ro
     command:
       - sh
       - -c
@@ -93,32 +110,59 @@ services:
             rm -f "$$tmp"
             echo "Database backup failed" >&2
           fi
-          if [ -d /data/sessions ]; then
-            sessions="/backups/sessions-$$stamp.tar.gz"
-            if tar -czf "$$sessions.tmp" -C /data sessions && test -s "$$sessions.tmp" && mv "$$sessions.tmp" "$$sessions"; then
-              chmod 600 "$$sessions"
-              find /backups -maxdepth 1 -type f -name 'sessions-*.tar.gz' -mtime +14 -delete
-            else
-              rm -f "$$sessions.tmp"
-              echo "Session backup failed" >&2
-            fi
-          fi
           sleep 86400
         done
     depends_on:
       postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+    logging: *logging
+    networks: [internal]
+  session-backup:
+    <<: *app
+    # The existing PostgreSQL backup service owns the 0700 host directory.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: $DATABASE_URL
+      DATA_DIR: /data
+      SESSION_BACKUP_KEY: ${SESSION_BACKUP_KEY:-}
+    volumes:
+      - ./backups:/backups
+      - app_data:/data:ro
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        chmod 700 /backups
+        while true; do
+          if python -m app.storage.session_backup; then
+            touch /tmp/session-backup-ok
+            sleep 86400
+          else
+            echo "Session backup failed" >&2
+            sleep 3600
+          fi
+        done
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; assert time.time()-os.stat('/tmp/session-backup-ok').st_mtime < 93600"]
+      interval: 1h
+      start_period: 2m
+      timeout: 10s
+      retries: 2
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      worker: {condition: service_started}
     logging: *logging
     networks: [internal]
   bot:
     <<: *app
     restart: unless-stopped
     command: ["python", "-m", "app.bot.main"]
-    env_file: .env
-    environment:
-      DATABASE_URL: $DATABASE_URL
-      REDIS_URL: $REDIS_URL
-      DATA_DIR: /data
-      CAPTCHA_SOLVER_URL: http://captcha-solver:8081
+    environment: *telegram-env
     volumes: [app_data:/data]
     depends_on:
       postgres: {condition: service_healthy}
@@ -130,10 +174,10 @@ services:
     <<: *app
     restart: unless-stopped
     command: ["uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8080"]
-    env_file: .env
     environment:
+      APP_ENV: ${APP_ENV:-production}
       DATABASE_URL: $DATABASE_URL
-      REDIS_URL: $REDIS_URL
+      API_SECRET_KEY: $API_SECRET_KEY
     depends_on:
       postgres: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}
@@ -150,13 +194,14 @@ services:
     <<: *app
     restart: unless-stopped
     command: ["python", "-m", "app.workers.main"]
-    env_file: .env
-    environment:
-      DATABASE_URL: $DATABASE_URL
-      REDIS_URL: $REDIS_URL
-      DATA_DIR: /data
-      CAPTCHA_SOLVER_URL: http://captcha-solver:8081
+    environment: *telegram-env
     volumes: [app_data:/data]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,redis; from app.workers.redis_keys import WORKER_HEARTBEAT; sys.exit(0 if redis.from_url(os.environ['REDIS_URL']).exists(WORKER_HEARTBEAT) else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     # Releasing Telegram session leases and disconnecting clients takes time.
     stop_grace_period: 45s
     depends_on:

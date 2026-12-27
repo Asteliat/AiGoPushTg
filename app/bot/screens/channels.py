@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from app.bot.core import CANCEL
 from app.bot.core import Flow
 from app.bot.core import cfg
@@ -18,11 +20,14 @@ from app.bot.core import prompt_message
 from app.bot.core import router
 from app.bot.navigation import cancel_return_for
 from app.bot.screens.runtime import format_duration
+from app.services.ai_responses import global_ai_enabled
 from app.services.channels import decode_channel_comment_policy_action
 from app.services.channels import effective_channel_chat_replies_enabled
 from app.services.channels import effective_channel_reply_mode
 from app.services.channels import encode_channel_comment_policy_action
 from app.services.channels import resolve_channel_comment_policy
+from app.services.learning_access import approval_token
+from app.services.secrets import read_api_key
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent
 from app.storage.models import ChannelAnalysis
@@ -296,6 +301,9 @@ async def channel_reply_toggle(c):
         new_state = not binding.reply_enabled
         binding.reply_enabled = new_state
         binding.enabled = new_state
+        if new_state:
+            # Sync may have imported a disabled subscription long before it was enabled.
+            binding.activated_at = datetime.now(timezone.utc)
         try:
             await db.commit()
         except Exception:
@@ -423,8 +431,12 @@ async def channel_settings_screen(c, scope, object_id):
             else "не запускалось"
         )
         lines.append(f"Автообучение: {learning_state}")
-        if binding.learning_status != "training":
-            rows.append([("🧠 Обучить на 200 постах", f"channel:learn:{object_id}")])
+        if binding.learning_status == "training":
+            rows.append([("⏹ Отменить сбор истории", f"channel:cancellearn:{object_id}")])
+        if not cfg.history_learning_enabled:
+            lines.append("Сбор истории для обучения отключён на сервере.")
+        elif binding.learning_status != "training":
+            rows.append([("🧠 Обучить на истории канала", f"channel:learn:{object_id}")])
         rows.append([("↩️ Сбросить настройки канала", f"channel:inherit:{object_id}")])
     route = "gsettings" if scope == "global" else "csettings"
     await edit(c, "\n".join(lines), kb(rows), screen=f"channel:{route}:{object_id}")
@@ -991,35 +1003,88 @@ async def channel_inherit(c):
     await channel_settings_screen(c, "channel", binding_id)
 
 
-@router.callback_query(F.data.startswith("channel:learn:"))
-async def channel_learn(c):
-    if not await check_cb(c):
+@router.callback_query(F.data.startswith("channel:cancellearn:"))
+async def cancel_channel_learning(c):
+    """Stop further requests even if history collection has since been disabled."""
+    if not await check_cb(c) or not c.message or not await private(c.message):
         return
-    try:
-        await c.answer()
-    except Exception:
-        pass
     binding_id = int(c.data.split(":")[2])
+    async with SessionFactory() as db:
+        binding = await db.get(ChannelBinding, binding_id, with_for_update=True)
+        if not binding or binding.learning_status != "training":
+            await c.answer("Сбор истории уже завершён или отменён.", show_alert=True)
+            return
+        binding.learning_status = "idle"
+        binding.learning_started_at = None
+        binding.learning_agent_id = binding.learning_agent_url = None
+        await db.commit()
+    await channel_settings_screen(c, "channel", binding_id)
+
+
+@router.callback_query(F.data.startswith("channel:learn:"))
+@router.callback_query(F.data.startswith("channel:learnconfirm:"))
+async def channel_learn(c):
+    """Require a private confirmation for this channel and this exact provider."""
+    if not await check_cb(c) or not c.message or not await private(c.message):
+        return
+    if not cfg.history_learning_enabled:
+        await c.answer("Сбор истории для обучения отключён на сервере.", show_alert=True)
+        return
+    parts = c.data.split(":")
+    binding_id = int(parts[2])
     async with SessionFactory() as db:
         binding = await db.get(ChannelBinding, binding_id)
         account = await db.get(Account, binding.account_id) if binding else None
         if not binding or not account:
-            if c.message:
-                await c.message.answer("⚠️ Канал или аккаунт не найден.")
+            await c.answer("Канал или аккаунт не найден.", show_alert=True)
             return
         if binding.learning_status == "training":
-            if c.message:
-                await c.message.answer("Автообучение этого канала уже выполняется.")
+            await c.answer("Автообучение этого канала уже выполняется.", show_alert=True)
+            return
+        if not (
+            account.enabled and not account.manual_pause and account.ai_enabled
+            and await global_ai_enabled(db)
+        ):
+            await c.answer("Включите аккаунт и ИИ для аккаунта и всего бота.", show_alert=True)
+            return
+        agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
+        if not (
+            agent and agent.enabled and agent.base_url and agent.model and read_api_key(agent).strip()
+        ):
+            await c.answer("Сначала настройте и включите ИИ-агента.", show_alert=True)
+            return
+        try:
+            endpoint = urlsplit(agent.base_url)
+            hostname = endpoint.hostname
+        except ValueError:
+            hostname = None
+        if not hostname:
+            await c.answer("Проверьте адрес ИИ-провайдера.", show_alert=True)
+            return
+        # Refuse stale confirmations if the destination changed since the prompt.
+        token = approval_token(account.id, agent, f"channel:{binding.id}:{binding.channel_id}")
+        if parts[1] == "learn":
+            await edit(
+                c,
+                f"🧠 Обучение на истории канала «{binding.title}»\n\n"
+                "Тексты публикаций и комментариев будут переданы провайдеру ИИ "
+                f"для составления сводки. Агент «{agent.name}», сервер {hostname}. "
+                "Сводка сохранится в настройках канала.\n\n"
+                "Подтвердите, что у вас есть права на обработку и передачу этих данных.",
+                kb([[("Подтверждаю права и передачу данных",
+                      f"channel:learnconfirm:{binding.id}:{token}")]]),
+                cancel_to=f"channel:csettings:{binding.id}",
+            )
+            return
+        if parts[3:] != [token]:
+            await c.answer("Провайдер изменился. Подтвердите передачу заново.", show_alert=True)
             return
         binding.learning_status = "training"
         binding.learning_started_at = datetime.now(timezone.utc)
+        binding.learning_agent_id = agent.id
+        binding.learning_agent_url = agent.base_url
         await db.commit()
-        channel_title = binding.title
-    if c.message:
-        await c.message.answer(
-            f"🧠 Автообучение канала «{channel_title}» поставлено в работу. "
-            "Задача сохранена и автоматически продолжится после перезапуска Worker."
-        )
+    await channel_settings_screen(c, "channel", binding_id)
 
 
 @router.callback_query(F.data.startswith("channel:history:"))
@@ -1082,6 +1147,8 @@ async def channel_analysis_view(c):
         "pending": "Ожидает обработки",
         "approved": "Ожидает публикации",
         "publishing": "Публикуется",
+        "needs_review": "Требуется ручная проверка. Автоотправки не будет.",
+        "skipped_policy": "Пропущено после изменения настроек или истечения срока",
     }
     if row.publication_status == "legacy":
         decision = "не определялось в старом анализе"

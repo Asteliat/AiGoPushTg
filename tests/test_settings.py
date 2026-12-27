@@ -58,5 +58,6 @@ def test_production_validation_accepts_a_complete_config() -> None:
         telegram_api_id=1,
         telegram_api_hash="hash",
         api_secret_key="s3cret",
+        proxy_encryption_key="key",
         database_url="postgresql+asyncpg://aigopushtg:strong@postgres:5432/aigopushtg",
     ).validate_production()

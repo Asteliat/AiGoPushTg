@@ -3,10 +3,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_
 WORKDIR /app
 RUN addgroup --system app && adduser --system --ingroup app app
 # Dependencies first, so this layer is reused until pyproject.toml changes.
-COPY pyproject.toml ./
+COPY pyproject.toml constraints.txt ./
 RUN pip install --upgrade pip \
  && python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > /tmp/requirements.txt \
- && pip install -r /tmp/requirements.txt
+ && pip install -c constraints.txt -r /tmp/requirements.txt
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app

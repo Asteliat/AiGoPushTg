@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from aiogram import F
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
@@ -25,20 +27,11 @@ from app.bot.core import (
 from app.bot.navigation import resolve_screen, restore_previous_screen
 
 
-def _login_cleanups():
-    """Imported lazily so screen modules register handlers in the documented order."""
-    from app.bot.screens.login import cleanup_phone_login, cleanup_qr_login
-
-    return cleanup_phone_login, cleanup_qr_login
-
-
 async def _abort_login(telegram_id: int) -> None:
     task = LOGIN_TASKS.pop(telegram_id, None)
     if task and not task.done():
         task.cancel()
-    cleanup_phone_login, cleanup_qr_login = _login_cleanups()
-    await cleanup_phone_login(telegram_id)
-    await cleanup_qr_login(telegram_id)
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @router.message(CommandStart())

@@ -64,7 +64,7 @@ def setup(
         redis=redis,
         client=client,
         event=event,
-        db=SimpleNamespace(scalars=factory().scalars),
+        db=factory(),
     )
 
 
@@ -154,4 +154,12 @@ async def test_empty_response_setting_disables_the_reply() -> None:
     handled = await run(env, incoming="цена")
 
     assert handled is False
+    assert env.client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_settings_changed_after_reserving_message_cancel_static_reply() -> None:
+    env = setup()
+    env.factory.scalar_queue = [env.factory.scalar_rows, []]
+    assert not await run(env)
     assert env.client.sent == []
