@@ -10,8 +10,9 @@ import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from telethon import events, utils
 from telethon.errors import FloodWaitError, MsgIdInvalidError
 from telethon.tl.functions.messages import GetDiscussionMessageRequest
@@ -23,15 +24,20 @@ from app.services.channels import (
     effective_channel_chat_replies_enabled,
     effective_channel_reply_mode,
     learn_channel_style,
+    publication_context,
     resolve_channel_comment_policy,
 )
 from app.services.ai_responses import global_ai_enabled
+from app.services.learning_access import authorized_agent
 from app.storage.db import SessionFactory
 from app.storage.models import Account, AIAgent, ChannelAnalysis, ChannelBinding, ChannelPostState
 from app.workers import redis_keys
 from app.workers.channel_publication import first_defined, publication_status_text
 from app.workers.channel_recovery import (
-    is_stale_processing,
+    MAX_RECOVERY_AGE,
+    PROCESSING_STALE_MINUTES,
+    as_utc,
+    post_is_current,
     should_scan_recovered_post,
 )
 from app.workers.channel_filters import (
@@ -47,23 +53,22 @@ _utcnow = utcnow
 
 SCAN_INTERVAL_SECONDS = 60
 RECOVERY_SCAN_LIMIT = 500
+RECOVERY_DUE_BATCH = 10
+RECOVERY_NEW_BATCH = 5
+MAX_PARALLEL_POSTS = 3
+MAX_PENDING_POSTS = 15
+POST_LOCK_TTL = 30 * 60
+COOLDOWN_LOCK_TTL = 90
 PUBLISHED_REPLY_POLL_LIMIT = 100
+PUBLISHED_REPLY_POLL_BATCH = 10
 PUBLISHED_REPLY_COMMENT_LIMIT = 100
 DISCUSSION_COMMENT_SCAN_LIMIT = 100
 DISCUSSION_COMMENT_CONTEXT_LIMIT = 10
 
 @dataclass(frozen=True, slots=True)
-class PublicationOutcome:
-    """Result of the publication attempt for one channel post."""
-
-    status: str
-    holds_cooldown_lock: bool
-
-@dataclass(frozen=True, slots=True)
 class PostClaim:
     """What processing a channel post needs after it has been claimed."""
 
-    lock_acquired: bool
     was_waiting: bool
     comment_policy_enabled: bool
     comment_policy_action: str
@@ -89,11 +94,15 @@ class ChannelMonitor:
         self.route_chat_reply = route_chat_reply
         self.recovery_task: asyncio.Task | None = None
         self.active_posts: set[tuple[int, int]] = set()
+        self.pending_posts: set[tuple[int, int]] = set()
+        self.post_slots = asyncio.Semaphore(MAX_PARALLEL_POSTS)
+        self.poll_slots = asyncio.Semaphore(2)
         self.background_tasks: set[asyncio.Task] = set()
         self.active_channel_learning: set[int] = set()
         self.discussion_channels: dict[int, int] = {}
         self.discussion_entities: dict[int, object] = {}
         self.active_reply_polls: set[int] = set()
+        self.reply_poll_offsets: dict[int, int] = {}
 
     def install(self) -> None:
         """Register the monitor handlers and start the recovery loop."""
@@ -102,118 +111,151 @@ class ChannelMonitor:
         self.recovery_task = self.spawn(self.recovery_loop())
 
 
-    async def _publish_comment(
-        self,
-        *,
-        account,
-        channel_id: int,
-        post_id: int,
-        result,
-        publication_status: str,
-        cooldown_seconds: int,
-        group_entity,
-        group_peer_id: int,
-        root_message_id: int,
-        cooldown_lock_key: str,
-    ) -> PublicationOutcome | None:
-        """Publish the AI comment as a reply to the discussion root.
+    def _analysis_query(self, channel_id: int, post_id: int):
+        return select(ChannelAnalysis).where(
+            ChannelAnalysis.account_id == self.account_id,
+            ChannelAnalysis.channel_id == channel_id,
+            ChannelAnalysis.post_id == post_id,
+        )
 
-        Returns ``None`` when another publication currently holds the channel
-        cooldown lock; the post is re-queued in that case.
-        """
-        cooldown_lock_acquired = False
-        if publication_status == "approved" or publication_status == "publishing":
-            if cooldown_seconds:
-                cooldown_lock_key = redis_keys.channel_cooldown_lock(
-                    self.account_id, channel_id
-                )
-                cooldown_lock_acquired = bool(await self.redis.set(
-                    cooldown_lock_key, str(post_id), nx=True, ex=90
-                ))
-                if not cooldown_lock_acquired:
-                    await self.update_state(
-                        channel_id, post_id, status="retry",
-                        next_retry_at=_utcnow() + timedelta(seconds=60),
-                        last_error="another channel publication is in progress",
-                    )
-                    return
-                cooldown_key = redis_keys.channel_reply_cooldown(self.account_id, channel_id)
-                if await self.redis.exists(cooldown_key):
-                    async with SessionFactory() as db:
-                        current = await db.scalar(select(ChannelAnalysis).where(
-                            ChannelAnalysis.account_id == self.account_id,
-                            ChannelAnalysis.channel_id == channel_id,
-                            ChannelAnalysis.post_id == post_id,
+    async def _release_lock(self, key: str, token: str) -> None:
+        try:
+            await self.redis.eval(redis_keys.CAS_DELETE, 1, key, token)
+        except Exception:
+            logging.exception("Could not release channel lock: %s", key)
+
+    async def _find_sent_comment(self, account, analysis, group_entity, root_message_id):
+        """Resolve a previous ambiguous send. An unsuccessful lookup never permits a resend."""
+        if analysis.published_comment_id:
+            found = await self.client.get_messages(group_entity, ids=int(analysis.published_comment_id))
+            if found and found.out:
+                return found
+        async for candidate in self.client.iter_messages(
+            group_entity, reply_to=root_message_id, limit=100
+        ):
+            if (
+                candidate.out
+                and int(candidate.sender_id or 0) == int(account.telegram_user_id or 0)
+                and (candidate.message or "").strip() == analysis.suggested_response.strip()
+            ):
+                return candidate
+        return None
+
+    async def _publish_comment(
+        self, *, account, channel_id, post_id, post_date, recovering,
+        group_entity, group_peer_id, root_message_id, post_token,
+    ) -> str | None:
+        """Reserve one send in PostgreSQL and never re-send an uncertain publication."""
+        cooldown_lock = redis_keys.channel_cooldown_lock(self.account_id, channel_id)
+        cooldown_key = redis_keys.channel_reply_cooldown(self.account_id, channel_id)
+        lock_token = uuid4().hex
+        locked = False
+        cooldown = 0
+        query = self._analysis_query(channel_id, post_id)
+        try:
+            async with SessionFactory() as db:
+                current = await db.scalar(query.with_for_update())
+                if not current:
+                    raise RuntimeError("Channel analysis disappeared before publication")
+                reconcile = current.publication_status == "publishing"
+                if not reconcile and current.publication_status != "approved":
+                    return current.publication_status
+
+                if not reconcile:
+                    # Re-read in a new transaction after the slow model call. No Telegram
+                    # lookup or generation can intervene between this decision and send.
+                    fresh = await db.get(Account, self.account_id)
+                    binding = await db.scalar(select(ChannelBinding).where(
+                        ChannelBinding.account_id == self.account_id,
+                        ChannelBinding.channel_id == channel_id,
+                    ))
+                    agent = await db.get(AIAgent, fresh.ai_agent_id) if fresh and fresh.ai_agent_id else None
+                    if (
+                        not fresh or not binding or not agent
+                        or current.publication_context != publication_context(fresh, binding, agent)
+                    ):
+                        current.publication_status = "needs_review"
+                        current.publication_error = "Настройки генерации изменились или не сохранены."
+                        await db.commit()
+                        return current.publication_status
+                    if not (
+                        fresh and fresh.enabled and fresh.ai_enabled and not fresh.manual_pause
+                        and fresh.ai_agent_id == account.ai_agent_id and agent and agent.enabled
+                        and binding and binding.enabled and binding.reply_enabled
+                        and binding.discussion_group_id == group_peer_id
+                        and post_is_current(
+                            post_date, binding.activated_at, _utcnow(), recovering=recovering
+                        )
+                        and await global_ai_enabled(db)
+                    ):
+                        current.publication_status = "skipped_policy"
+                        await db.commit()
+                        return current.publication_status
+                    if effective_channel_reply_mode(fresh, binding) != "automatic":
+                        current.publication_status = "manual"
+                        await db.commit()
+                        return current.publication_status
+                    cooldown = max(0, int(first_defined(
+                        binding.reply_cooldown_seconds_override,
+                        agent.channel_reply_cooldown_seconds_override,
+                        fresh.channel_reply_cooldown_seconds,
+                    ) or 0))
+                    if cooldown:
+                        locked = bool(await self.redis.set(
+                            cooldown_lock, lock_token, nx=True, ex=COOLDOWN_LOCK_TTL
                         ))
-                        if current:
+                        if not locked:
+                            await self.update_state(
+                                channel_id, post_id, status="retry",
+                                next_retry_at=_utcnow() + timedelta(seconds=60),
+                                last_error="another channel publication is in progress",
+                            )
+                            return None
+                        if await self.redis.exists(cooldown_key):
                             current.publication_status = "skipped_cooldown"
                             await db.commit()
-                    publication_status = "skipped_cooldown"
-
-            if publication_status in {"approved", "publishing"}:
-                async with SessionFactory() as db:
-                    current = await db.scalar(select(ChannelAnalysis).where(
-                        ChannelAnalysis.account_id == self.account_id,
-                        ChannelAnalysis.channel_id == channel_id,
-                        ChannelAnalysis.post_id == post_id,
-                    ))
-                    if not current:
-                        raise RuntimeError("Channel analysis disappeared before publication")
-                    if current.publication_status == "approved":
-                        current.publication_status = "publishing"
-                        current.discussion_group_id = group_peer_id
-                        await db.commit()
-                    was_publishing = current.publication_status == "publishing"
-                    known_comment_id = current.published_comment_id
-
-                sent_message = None
-                if was_publishing and known_comment_id:
-                    sent_message = await self.client.get_messages(group_entity, ids=int(known_comment_id))
-                if sent_message is None and was_publishing:
-                    # Recover the narrow crash window where Telegram accepted the
-                    # comment but the worker stopped before saving its message ID.
-                    async for candidate in self.client.iter_messages(
-                        group_entity, reply_to=root_message_id, limit=100
+                            return current.publication_status
+                    if not await self.redis.eval(
+                        redis_keys.CAS_EXPIRE, 1,
+                        redis_keys.channel_post(self.account_id, channel_id, post_id),
+                        post_token, POST_LOCK_TTL,
                     ):
-                        if (
-                            candidate.out
-                            and int(candidate.sender_id or 0) == int(account.telegram_user_id or 0)
-                            and (candidate.message or "").strip() == result.suggested_response.strip()
-                        ):
-                            sent_message = candidate
-                            break
-                if sent_message is None:
-                    sent_message = await self.client.send_message(
-                        group_entity, result.suggested_response, reply_to=root_message_id
-                    )
+                        return None
+                    current.publication_status = "publishing"
+                    current.discussion_group_id = group_peer_id
+                    await db.commit()
 
-                async with SessionFactory() as db:
-                    current = await db.scalar(select(ChannelAnalysis).where(
-                        ChannelAnalysis.account_id == self.account_id,
-                        ChannelAnalysis.channel_id == channel_id,
-                        ChannelAnalysis.post_id == post_id,
-                    ))
-                    if current:
-                        current.published_comment_id = int(sent_message.id)
-                        current.discussion_group_id = group_peer_id
-                        current.publication_status = "published"
-                        current.publication_error = ""
-                        await db.commit()
-                if cooldown_seconds:
-                    await self.redis.set(
-                        redis_keys.channel_reply_cooldown(self.account_id, channel_id),
-                        "1", ex=cooldown_seconds,
+            sent = None
+            if reconcile:
+                if current.discussion_group_id in (None, group_peer_id):
+                    sent = await self._find_sent_comment(
+                        account, current, group_entity, root_message_id
                     )
-                publication_status = "published"
-                logging.info(
-                    "Channel-level comment published: account=%s channel_id=%s post_id=%s "
-                    "discussion_group=%s comment_id=%s",
-                    self.account_id, channel_id, post_id, group_peer_id, int(sent_message.id),
+            else:
+                sent = await self.client.send_message(
+                    group_entity, current.suggested_response, reply_to=root_message_id
                 )
-        return PublicationOutcome(
-            status=publication_status,
-            holds_cooldown_lock=cooldown_lock_acquired,
-        )
+            async with SessionFactory() as db:
+                row = await db.scalar(query.with_for_update())
+                if not row:
+                    raise RuntimeError("Channel analysis disappeared after publication")
+                if row.publication_status != "publishing":
+                    return row.publication_status
+                if sent is None:
+                    row.publication_status = "needs_review"
+                    row.publication_error = "Не удалось подтвердить предыдущую отправку."
+                else:
+                    row.published_comment_id = int(sent.id)
+                    row.discussion_group_id = group_peer_id
+                    row.publication_status = "published"
+                    row.publication_error = ""
+                await db.commit()
+            if sent is not None and cooldown:
+                await self.redis.set(cooldown_key, "1", ex=cooldown)
+            return row.publication_status
+        finally:
+            if locked:
+                await self._release_lock(cooldown_lock, lock_token)
 
     async def _resolve_discussion(
         self, channel_entity, channel_id: int, post_id: int
@@ -273,7 +315,8 @@ class ChannelMonitor:
         return group_entity, root_message, group_peer_id, root_message_id
 
     async def _claim_post(
-        self, channel_id: int, post_id: int, stored_post_text: str, channel_title: str
+        self, channel_id: int, post_id: int, stored_post_text: str, channel_title: str,
+        *, post_date, recovering: bool,
     ) -> PostClaim | None:
         """Mark the post as processing and return what the pipeline needs.
 
@@ -281,8 +324,6 @@ class ChannelMonitor:
         channel is paused, another worker holds the lock, the post is already done,
         or its retry time has not come yet.
         """
-        lock_key = redis_keys.channel_post(self.account_id, channel_id, post_id)
-        lock_acquired = False
         was_waiting = False
         comment_policy_enabled = False
         comment_policy_action = "wait"
@@ -300,6 +341,9 @@ class ChannelMonitor:
                 not account or not binding or not account.enabled or account.manual_pause
                 or not account.ai_enabled or not await global_ai_enabled(db)
                 or not account.ai_agent_id
+                or not post_is_current(
+                    post_date, binding.activated_at, _utcnow(), recovering=recovering
+                )
             ):
                 return
 
@@ -310,10 +354,6 @@ class ChannelMonitor:
                 wait_seconds,
             ) = resolve_channel_comment_policy(account, binding)
 
-            lock_acquired = bool(await self.redis.set(lock_key, "processing", nx=True, ex=30 * 60))
-            if not lock_acquired:
-                return
-
             state = await db.scalar(select(ChannelPostState).where(
                 ChannelPostState.account_id == self.account_id,
                 ChannelPostState.channel_id == channel_id,
@@ -322,16 +362,14 @@ class ChannelMonitor:
             now = _utcnow()
             if state:
                 was_waiting = state.status == "waiting"
-                if state.status == "done":
-                    await self.redis.set(lock_key, "done", ex=365 * 24 * 3600)
-                    return
-                if (
-                    state.next_retry_at and state.next_retry_at > now
-                    and not (was_waiting and not comment_policy_enabled)
-                ):
-                    return
-                if state.status == "processing" and not is_stale_processing(
-                    state.status, state.updated_at, now
+                legacy_skip = state.status == "done" and is_legacy_comment_threshold_skip(state.last_error)
+                if not legacy_skip and not should_scan_recovered_post(
+                    status=state.status,
+                    next_retry_at=None if was_waiting and not comment_policy_enabled else state.next_retry_at,
+                    updated_at=state.updated_at,
+                    message_date=post_date,
+                    binding_created_at=binding.activated_at or binding.created_at,
+                    now=now,
                 ):
                     return
                 state.status = "processing"
@@ -355,7 +393,6 @@ class ChannelMonitor:
                 db.add(state)
             await db.commit()
         return PostClaim(
-            lock_acquired=lock_acquired,
             was_waiting=was_waiting,
             comment_policy_enabled=comment_policy_enabled,
             comment_policy_action=comment_policy_action,
@@ -501,6 +538,13 @@ class ChannelMonitor:
             return
         self.active_reply_polls.add(binding_id)
         try:
+            async with self.poll_slots:
+                await self._poll_replies(binding, channel_entity)
+        finally:
+            self.active_reply_polls.discard(binding_id)
+
+    async def _poll_replies(self, binding, channel_entity):
+        try:
             async with SessionFactory() as db:
                 published_rows = list((await db.scalars(
                     select(ChannelAnalysis).where(
@@ -512,7 +556,15 @@ class ChannelMonitor:
                     ).order_by(ChannelAnalysis.created_at.desc()).limit(PUBLISHED_REPLY_POLL_LIMIT)
                 )).all())
 
-            for analysis in published_rows:
+            # Keep the newest thread responsive while rotating through older ones.
+            if not published_rows:
+                return
+            start = self.reply_poll_offsets.get(binding.id, 1)
+            if start >= len(published_rows):
+                start = 1
+            stop = min(len(published_rows), start + PUBLISHED_REPLY_POLL_BATCH - 1)
+            self.reply_poll_offsets[binding.id] = stop
+            for analysis in [published_rows[0], *published_rows[start:stop]]:
                 group_peer_id = int(analysis.discussion_group_id)
                 published_by_id = {
                     int(row.published_comment_id): row
@@ -581,10 +633,11 @@ class ChannelMonitor:
                 "Published-comment reply polling failed: account=%s channel_id=%s",
                 self.account_id, int(binding.channel_id),
             )
-        finally:
-            self.active_reply_polls.discard(binding_id)
 
-    async def process_post(self, channel_entity, channel_id: int, post_id: int, post_text: str, channel_title: str, post_message=None):
+    async def process_post(
+        self, channel_entity, channel_id: int, post_id: int, post_text: str,
+        channel_title: str, post_message=None, *, recovering: bool = False,
+    ):
         key = (channel_id, post_id)
         post_text = post_text or ""
         if key in self.active_posts or not has_channel_post_content(post_text, post_message):
@@ -592,21 +645,21 @@ class ChannelMonitor:
         stored_post_text = post_text.strip() or "[Фотография без текстового описания]"
         self.active_posts.add(key)
         lock_key = redis_keys.channel_post(self.account_id, channel_id, post_id)
-        cooldown_lock_key = None
-        cooldown_lock_acquired = False
+        post_token = uuid4().hex
         lock_acquired = False
-        was_waiting = False
-        comment_policy_enabled = False
-        comment_policy_action = "wait"
-        min_comments = 2
-        wait_seconds = 300
+        post_date = getattr(post_message, "date", None)
         try:
+            lock_acquired = bool(await self.redis.set(
+                lock_key, post_token, nx=True, ex=POST_LOCK_TTL
+            ))
+            if not lock_acquired:
+                return
             claim = await self._claim_post(
-                channel_id, post_id, stored_post_text, channel_title
+                channel_id, post_id, stored_post_text, channel_title,
+                post_date=post_date, recovering=recovering,
             )
             if claim is None:
                 return
-            lock_acquired = claim.lock_acquired
             was_waiting = claim.was_waiting
             comment_policy_enabled = claim.comment_policy_enabled
             comment_policy_action = claim.comment_policy_action
@@ -679,7 +732,6 @@ class ChannelMonitor:
                     channel_id, post_id, status="done",
                     next_retry_at=None, last_error=reason,
                 )
-                await self.redis.set(lock_key, "done", ex=365 * 24 * 3600)
                 return
 
             async with SessionFactory() as db:
@@ -725,9 +777,18 @@ class ChannelMonitor:
                     image_data_uri=image_data_uri,
                     reply_requested=reply_requested,
                 )
-                result.discussion_group_id = group_peer_id
+                if result.publication_status == "pending":
+                    result.discussion_group_id = group_peer_id
                 if not result.should_reply and result.publication_status == "pending":
                     result.publication_status = "skipped_ai"
+                    await db.commit()
+
+                if (
+                    result.publication_status in {"pending", "approved"}
+                    and result.publication_context != publication_context(account, binding, agent)
+                ):
+                    result.publication_status = "needs_review"
+                    result.publication_error = "Настройки генерации изменились или не сохранены."
                     await db.commit()
 
                 # Existing analyses from before publication support was introduced are
@@ -747,7 +808,6 @@ class ChannelMonitor:
                     )
                     await self.send_log(notification, category="channels")
                     await self.update_state(channel_id, post_id, status="done", next_retry_at=None, last_error="")
-                    await self.redis.set(lock_key, "done", ex=365 * 24 * 3600)
                     return
 
                 if result.publication_status == "pending":
@@ -756,39 +816,26 @@ class ChannelMonitor:
 
                 mode = effective_channel_reply_mode(account, binding)
                 account_name = account.display_name
-                effective_cooldown = first_defined(
-                    binding.reply_cooldown_seconds_override,
-                    agent.channel_reply_cooldown_seconds_override,
-                    account.channel_reply_cooldown_seconds,
-                )
-                cooldown_seconds = max(0, int(effective_cooldown or 0))
-
                 if result.publication_status == "approved" and mode != "automatic":
                     result.publication_status = "manual"
                     await db.commit()
 
                 publication_status = result.publication_status
 
-            cooldown_lock_key = redis_keys.channel_cooldown_lock(
-                self.account_id, channel_id
-            )
             if publication_status in {"approved", "publishing"}:
-                outcome = await self._publish_comment(
+                publication_status = await self._publish_comment(
                     account=account,
                     channel_id=channel_id,
                     post_id=post_id,
-                    result=result,
-                    publication_status=publication_status,
-                    cooldown_seconds=cooldown_seconds,
+                    post_date=post_date,
+                    recovering=recovering,
                     group_entity=group_entity,
                     group_peer_id=group_peer_id,
                     root_message_id=root_message_id,
-                    cooldown_lock_key=cooldown_lock_key,
+                    post_token=post_token,
                 )
-                if outcome is None:
+                if publication_status is None:
                     return
-                publication_status = outcome.status
-                cooldown_lock_acquired = outcome.holds_cooldown_lock
             label = "по теме" if result.on_topic else "не по теме"
             status_text = publication_status_text(publication_status)
             notification = (
@@ -802,7 +849,6 @@ class ChannelMonitor:
             )
             await self.send_log(notification, category="channels")
             await self.update_state(channel_id, post_id, status="done", next_retry_at=None, last_error="")
-            await self.redis.set(lock_key, "done", ex=365 * 24 * 3600)
 
         except AIUnavailableError as exc:
             logging.warning(
@@ -848,52 +894,58 @@ class ChannelMonitor:
             )
         finally:
             try:
-                if cooldown_lock_acquired and cooldown_lock_key:
-                    await self.redis.delete(cooldown_lock_key)
                 if lock_acquired:
-                    async with SessionFactory() as db:
-                        state_status = await db.scalar(select(ChannelPostState.status).where(
-                            ChannelPostState.account_id == self.account_id,
-                            ChannelPostState.channel_id == channel_id,
-                            ChannelPostState.post_id == post_id,
-                        ))
-                    if state_status != "done":
-                        await self.redis.delete(lock_key)
-            except Exception:
-                logging.exception("Could not release channel post locks: account=%s channel_id=%s post_id=%s", self.account_id, channel_id, post_id)
+                    await self._release_lock(lock_key, post_token)
             finally:
                 self.active_posts.discard(key)
 
     async def process_channel_learning(self, binding_id: int) -> None:
+        started = None
         try:
             async with SessionFactory() as db:
                 binding = await db.get(ChannelBinding, binding_id)
                 account = await db.get(Account, binding.account_id) if binding else None
                 if not binding or not account or binding.learning_status != "training":
                     return
-                if not account.enabled or account.manual_pause:
+                started = binding.learning_started_at
+                if account.id != self.account_id:
                     return
+                await authorized_agent(db, account, binding, started)
             prompt = await learn_channel_style(self.client, account=account, channel=binding)
             async with SessionFactory() as db:
-                current = await db.get(ChannelBinding, binding_id)
-                if current and current.learning_status == "training":
-                    current.learning_prompt = prompt
-                    current.learning_status = "idle"
-                    current.learning_started_at = None
-                    current.learning_completed_at = _utcnow()
-                    await db.commit()
+                current = await db.get(ChannelBinding, binding_id, with_for_update=True)
+                if (
+                    not current or current.learning_status != "training"
+                    or current.learning_started_at != started
+                ):
+                    return
+                owner = await db.get(Account, self.account_id)
+                await authorized_agent(db, owner, current, started)
+                current.learning_prompt = prompt
+                current.learning_status = "idle"
+                current.learning_started_at = None
+                current.learning_agent_id = current.learning_agent_url = None
+                current.learning_completed_at = _utcnow()
+                await db.commit()
             await self.send_log("Автообучение канала завершено: " + binding.title, category="learning")
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception:
             logging.exception("Channel learning failed for binding %s", binding_id)
             async with SessionFactory() as db:
-                current = await db.get(ChannelBinding, binding_id)
-                if current and current.learning_status == "training":
+                current = await db.get(ChannelBinding, binding_id, with_for_update=True)
+                if (
+                    current and current.learning_status == "training"
+                    and current.learning_started_at == started
+                ):
                     current.learning_status = "error"
                     current.learning_started_at = None
+                    current.learning_agent_id = current.learning_agent_url = None
                     await db.commit()
-            await self.send_log("Ошибка автообучения канала: " + str(exc)[:500], category="errors")
+            await self.send_log(
+                f"Ошибка автообучения канала #{binding_id}. Проверьте настройки ИИ и права на данные.",
+                category="errors",
+            )
         finally:
             self.active_channel_learning.discard(binding_id)
 
@@ -993,7 +1045,8 @@ class ChannelMonitor:
             return
 
         lock_key = f"aigopushtg:channel-to-chat:{self.account_id}:{chat_id}:{int(message.id)}"
-        if not await self.redis.set(lock_key, "processing", nx=True, ex=30 * 60):
+        token = uuid4().hex
+        if not await self.redis.set(lock_key, token, nx=True, ex=POST_LOCK_TTL):
             return
         try:
             logging.info(
@@ -1001,17 +1054,41 @@ class ChannelMonitor:
                 "account=%s channel=%s group_id=%s root_message_id=%s message_id=%s",
                 self.account_id, channel_title, chat_id, root_message_id, int(message.id),
             )
-            await self.route_chat_reply(event, channel_title, chat_context)
-            await self.redis.set(lock_key, "done", ex=365 * 24 * 3600)
+            await self.route_chat_reply(
+                event, channel_title, chat_context, channel_id=int(binding.channel_id)
+            )
+            await self.redis.eval(redis_keys.CAS_EXPIRE, 1, lock_key, token, 365 * 24 * 3600)
         except asyncio.CancelledError:
-            await self.redis.delete(lock_key)
+            await self._release_lock(lock_key, token)
             raise
         except Exception:
-            await self.redis.delete(lock_key)
+            await self._release_lock(lock_key, token)
             logging.exception(
                 "Could not route channel-discussion reply into Chats pipeline: account=%s group_id=%s message_id=%s",
                 self.account_id, chat_id, int(message.id),
             )
+
+    def _schedule_post(self, entity, channel_id, title, message, *, recovering: bool) -> bool:
+        """Bound queued tasks as well as running ones. History catches a burst on the next pass."""
+        key = (int(channel_id), int(message.id))
+        if key in self.pending_posts or key in self.active_posts:
+            return False
+        if len(self.pending_posts) >= MAX_PENDING_POSTS:
+            return False
+        self.pending_posts.add(key)
+
+        async def run():
+            try:
+                async with self.post_slots:
+                    await self.process_post(
+                        entity, *key, message.message or "", title,
+                        post_message=message, recovering=recovering,
+                    )
+            finally:
+                self.pending_posts.discard(key)
+
+        self.spawn(run())
+        return True
 
     async def handle(self, event):
         message = event.message
@@ -1019,59 +1096,130 @@ class ChannelMonitor:
             return
         if not event.is_channel or event.is_group:
             return
-        channel_id = int(event.chat_id)
-        logging.info(
-            "Channel post event: account=%s channel_id=%s post_id=%s text_length=%s",
-            self.account_id, channel_id, int(message.id), len(message.message or ""),
+        self._schedule_post(
+            event.chat, int(event.chat_id), getattr(event.chat, "title", "") or "Канал",
+            message, recovering=False,
         )
-        self.spawn(self.process_post(
-            event.chat, channel_id, int(message.id), message.message or "",
-            getattr(event.chat, "title", "") or "Канал", post_message=message,
-        ))
 
-    async def _recover_binding(self, binding) -> None:
-        """Revisit one channel: reopen legacy skips, discover its discussion, scan posts."""
-        now = _utcnow()
-        reopened_posts: list[int] = []
+    def _due_filters(self, binding, now):
+        return (
+            ChannelPostState.account_id == self.account_id,
+            ChannelPostState.channel_id == binding.channel_id,
+            or_(
+                ChannelPostState.next_retry_at.is_(None),
+                ChannelPostState.next_retry_at <= now,
+            ),
+            or_(
+                ChannelPostState.status.in_(("retry", "waiting", "queued")),
+                and_(
+                    ChannelPostState.status == "processing",
+                    ChannelPostState.updated_at <= now - timedelta(minutes=PROCESSING_STALE_MINUTES),
+                ),
+            ),
+        )
+
+    async def _retire_expired_posts(self, binding, post_ids, now):
+        """Close expired/deleted work without sending it or requesting AI analysis."""
+        if not post_ids:
+            return
         async with SessionFactory() as db:
-            known_states = list((await db.scalars(select(ChannelPostState).where(
+            rows = (await db.scalars(select(ChannelPostState).where(
+                *self._due_filters(binding, now), ChannelPostState.post_id.in_(post_ids)
+            ).with_for_update(skip_locked=True))).all()
+            if not rows:
+                return
+            for state in rows:
+                state.status = "done"
+                state.next_retry_at = None
+                state.updated_at = now
+                state.last_error = "post expired, predates activation or is unavailable"
+            analyses = (await db.scalars(select(ChannelAnalysis).where(
+                ChannelAnalysis.account_id == self.account_id,
+                ChannelAnalysis.channel_id == binding.channel_id,
+                ChannelAnalysis.post_id.in_([r.post_id for r in rows]),
+                ChannelAnalysis.publication_status.in_(("pending", "approved", "publishing")),
+            ).with_for_update())).all()
+            for row in analyses:
+                row.publication_status = (
+                    "needs_review" if row.publication_status == "publishing" else "skipped_policy"
+                )
+            await db.commit()
+
+    async def _recover_due(self, binding, entity, now):
+        """The durable retry queue is independent of Telegram's recent-history window."""
+        async with SessionFactory() as db:
+            due_rows = (await db.execute(select(
+                ChannelPostState.post_id, ChannelPostState.status, ChannelPostState.next_retry_at
+            ).where(
+                *self._due_filters(binding, now)
+            ).order_by(
+                ChannelPostState.next_retry_at.asc().nullsfirst(), ChannelPostState.id
+            ).limit(RECOVERY_DUE_BATCH))).all()
+        if not due_rows:
+            return
+        # A long wait chosen by the operator is not downtime. Only grant this
+        # exception to on-time comment checks, never to stale retries.
+        due = {
+            post_id: status == "waiting" and when is not None
+            and as_utc(when) >= now - MAX_RECOVERY_AGE
+            for post_id, status, when in due_rows
+        }
+        messages = await self.client.get_messages(entity, ids=list(due))
+        expired = set(due)
+        for message in messages:
+            if not message or not has_channel_post_content(message.message, message):
+                continue
+            recovering = not due[int(message.id)]
+            if not post_is_current(
+                message.date, binding.activated_at or binding.created_at, now, recovering=recovering
+            ):
+                continue
+            expired.discard(int(message.id))
+            self._schedule_post(
+                entity, binding.channel_id, binding.title, message, recovering=recovering
+            )
+        await self._retire_expired_posts(binding, expired, now)
+
+    async def _recover_recent(self, binding, entity, now):
+        """Only discover unseen posts. Already queued work goes through _recover_due."""
+        candidates = {}
+        async for message in self.client.iter_messages(entity, limit=RECOVERY_SCAN_LIMIT):
+            if not post_is_current(
+                message.date, binding.activated_at or binding.created_at, now, recovering=True
+            ):
+                # Telegram history is newest first.
+                if message.date:
+                    break
+                continue
+            if has_channel_post_content(message.message, message):
+                candidates[int(message.id)] = message
+        if not candidates:
+            return
+        async with SessionFactory() as db:
+            seen = (await db.execute(select(
+                ChannelPostState.post_id, ChannelPostState.status, ChannelPostState.last_error
+            ).where(
                 ChannelPostState.account_id == self.account_id,
                 ChannelPostState.channel_id == binding.channel_id,
-            ))).all())
-            for previous_state in known_states:
-                if (
-                    previous_state.status == "done"
-                    and is_legacy_comment_threshold_skip(previous_state.last_error)
-                ):
-                    # These posts were incorrectly marked terminal by the old
-                    # audience-comment threshold. Remove the permanent Redis lock
-                    # before reopening the DB state so they are processed once.
-                    await self.redis.delete(
-                        f"aigopushtg:channel-post:{self.account_id}:"
-                        f"{int(binding.channel_id)}:{int(previous_state.post_id)}"
-                    )
-                    previous_state.status = "queued"
-                    previous_state.next_retry_at = None
-                    previous_state.last_error = ""
-                    previous_state.updated_at = now
-                    reopened_posts.append(int(previous_state.post_id))
-            if reopened_posts:
-                await db.commit()
-            state_by_post = {
-                int(item.post_id): SimpleNamespace(
-                    status=item.status,
-                    next_retry_at=item.next_retry_at,
-                    updated_at=item.updated_at,
-                )
-                for item in known_states
-            }
-        for reopened_post_id in reopened_posts:
-            logging.warning(
-                "Re-queued post previously skipped by the removed comment threshold: "
-                "account=%s channel_id=%s post_id=%s",
-                self.account_id, int(binding.channel_id), reopened_post_id,
-            )
-        entity = await self.client.get_entity(binding.channel_id)
+                ChannelPostState.post_id.in_(list(candidates)),
+            ))).all()
+        for post_id, status, error in seen:
+            if status == "done" and is_legacy_comment_threshold_skip(error):
+                # Old releases wrote a permanent marker. Never erase a live owner's lock.
+                key = redis_keys.channel_post(self.account_id, binding.channel_id, post_id)
+                await self._release_lock(key, "done")
+            else:
+                candidates.pop(post_id, None)
+        scheduled = 0
+        for message in candidates.values():
+            if self._schedule_post(
+                entity, binding.channel_id, binding.title, message, recovering=True
+            ):
+                scheduled += 1
+            if scheduled >= RECOVERY_NEW_BATCH or len(self.pending_posts) >= MAX_PENDING_POSTS:
+                break
+
+    async def _discover_discussion(self, binding, entity) -> None:
         # A recent post can have comments disabled. Try several posts and
         # keep searching when Telegram reports MSG_ID_INVALID for one thread.
         async for recent_post in self.client.iter_messages(entity, limit=10):
@@ -1121,60 +1269,33 @@ class ChannelMonitor:
                 int(group.id), int(utils.get_peer_id(group)),
             )
             break
-        self.spawn(self.poll_published_comment_replies(binding, entity))
-        async for message in self.client.iter_messages(entity, limit=RECOVERY_SCAN_LIMIT):
-            body = (message.message or "").strip()
-            if not has_channel_post_content(body, message):
-                continue
-            previous = state_by_post.get(int(message.id))
-            if not should_scan_recovered_post(
-                status=previous.status if previous else None,
-                next_retry_at=previous.next_retry_at if previous else None,
-                updated_at=previous.updated_at if previous else None,
-                message_date=message.date,
-                binding_created_at=binding.created_at,
-                now=now,
-            ):
-                continue
-            logging.info(
-                "Channel recovery discovered post: account=%s channel_id=%s post_id=%s "
-                "previous_state=%s",
-                self.account_id, int(binding.channel_id), int(message.id),
-                previous.status if previous else "missing",
-            )
-            self.spawn(self.process_post(
-                entity, int(binding.channel_id), int(message.id), body,
-                binding.title or getattr(entity, "title", "") or "Канал",
-                post_message=message,
-            ))
 
-    async def _poll_disabled_channel_bindings(self, bindings) -> None:
-        """Keep answering existing comment threads of channels that were switched off."""
-        enabled_channel_ids = {int(item.channel_id) for item in bindings}
-        async with SessionFactory() as db:
-            all_channel_bindings = list((await db.scalars(
-                select(ChannelBinding).where(ChannelBinding.account_id == self.account_id)
-            )).all())
-        enabled_channel_ids = {int(item.channel_id) for item in bindings}
-        for old_binding in all_channel_bindings:
-            if int(old_binding.channel_id) in enabled_channel_ids:
-                continue
-            try:
-                old_entity = await self.client.get_entity(old_binding.channel_id)
-                self.spawn(self.poll_published_comment_replies(old_binding, old_entity))
-            except Exception:
-                logging.exception(
-                    "Could not poll replies for disabled channel binding: account=%s channel_id=%s",
-                    self.account_id, int(old_binding.channel_id),
-                )
+    async def _recover_binding(self, binding, account) -> None:
+        """Revisit individual posts and, when enabled, replies to past comments."""
+        new_posts = binding.enabled and binding.reply_enabled
+        dialogs = effective_channel_chat_replies_enabled(account, binding)
+        if not new_posts and not dialogs:
+            return
+        entity = await self.client.get_entity(binding.channel_id)
+        if dialogs and binding.id not in self.active_reply_polls:
+            self.spawn(self.poll_published_comment_replies(binding, entity))
+        if new_posts:
+            now = _utcnow()
+            await self._recover_due(binding, entity, now)
+            if not binding.discussion_group_id:
+                await self._discover_discussion(binding, entity)
+            if len(self.pending_posts) < MAX_PENDING_POSTS:
+                await self._recover_recent(binding, entity, now)
 
     async def _start_pending_channel_learning(self) -> None:
         """Start the style collector for channels whose learning is queued."""
+        if self.active_channel_learning:
+            return
         async with SessionFactory() as db:
             training_bindings = list((await db.scalars(select(ChannelBinding).where(
                 ChannelBinding.account_id == self.account_id,
                 ChannelBinding.learning_status == "training",
-            ))).all())
+            ).order_by(ChannelBinding.learning_started_at).limit(1))).all())
         for learning_binding in training_bindings:
             if learning_binding.id not in self.active_channel_learning:
                 self.active_channel_learning.add(learning_binding.id)
@@ -1186,27 +1307,29 @@ class ChannelMonitor:
             if not self.client.is_connected():
                 return
             try:
-                async with SessionFactory() as db:
-                    saved_mappings = list((await db.execute(
-                        select(ChannelBinding.channel_id, ChannelBinding.discussion_group_id).where(
-                            ChannelBinding.account_id == self.account_id,
-                            ChannelBinding.enabled.is_(True),
-                            ChannelBinding.discussion_group_id.is_not(None),
-                        )
-                    )).all())
-                for saved_channel_id, saved_group_id in saved_mappings:
-                    self.discussion_channels[int(saved_group_id)] = int(saved_channel_id)
-                async with SessionFactory() as db:
-                    bindings = list((await db.scalars(select(ChannelBinding).where(
-                        ChannelBinding.account_id == self.account_id,
-                        ChannelBinding.enabled.is_(True),
-                    ))).all())
                 await self._start_pending_channel_learning()
-                await self._poll_disabled_channel_bindings(bindings)
+                async with SessionFactory() as db:
+                    account = await db.get(Account, self.account_id)
+                    bindings = []
+                    if (
+                        account and account.enabled and not account.manual_pause
+                        and account.ai_enabled and account.ai_agent_id and await global_ai_enabled(db)
+                    ):
+                        has_threads = select(ChannelAnalysis.id).where(
+                            ChannelAnalysis.account_id == self.account_id,
+                            ChannelAnalysis.channel_id == ChannelBinding.channel_id,
+                            ChannelAnalysis.publication_status == "published",
+                        ).exists()
+                        bindings = (await db.scalars(select(ChannelBinding).where(
+                            ChannelBinding.account_id == self.account_id,
+                            or_(ChannelBinding.enabled.is_(True), has_threads),
+                        ))).all()
 
                 for binding in bindings:
+                    if binding.enabled and binding.discussion_group_id:
+                        self.discussion_channels[int(binding.discussion_group_id)] = int(binding.channel_id)
                     try:
-                        await self._recover_binding(binding)
+                        await self._recover_binding(binding, account)
                     except Exception:
                         logging.exception(
                             "Channel recovery scan failed for account %s channel %s",

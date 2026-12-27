@@ -1,7 +1,6 @@
 import pytest
 
 
-@pytest.mark.asyncio
 def test_sqlite_session_snapshot_is_valid_and_independent(tmp_path):
     import sqlite3
 
@@ -223,9 +222,11 @@ async def test_preview_manual_message_target_resolves_one_group(monkeypatch):
     from types import SimpleNamespace
 
     from app.telegram_gateway import management
+    from telethon.tl.types import Channel, ChatPhotoEmpty
 
-    entity = SimpleNamespace(
+    entity = Channel(
         id=77, title="Test group", username="testgroup",
+        photo=ChatPhotoEmpty(), date=None,
         megagroup=True, gigagroup=False, broadcast=False,
     )
 
@@ -243,7 +244,7 @@ async def test_preview_manual_message_target_resolves_one_group(monkeypatch):
 
     result = await management.preview_message_target(1, "https://t.me/testgroup")
     assert result["title"] == "Test group"
-    assert result["peer_id"] == 77
+    assert result["peer_id"] == -1000000000077
     assert result["kind"] == "группа"
 
 
@@ -253,9 +254,11 @@ async def test_send_manual_message_uses_plain_text_and_one_explicit_peer(monkeyp
     from types import SimpleNamespace
 
     from app.telegram_gateway import management
+    from telethon.tl.types import Channel, ChatPhotoEmpty
 
-    entity = SimpleNamespace(
+    entity = Channel(
         id=88, title="Private group", username="privategroup",
+        photo=ChatPhotoEmpty(), date=None,
         megagroup=True, gigagroup=False, broadcast=False,
     )
     sent = {}
@@ -277,10 +280,11 @@ async def test_send_manual_message_uses_plain_text_and_one_explicit_peer(monkeyp
     monkeypatch.setattr(management, "isolated_account_client", fake_client)
 
     result = await management.send_message_to_chat(
-        1, "https://t.me/privategroup", "Текст без форматирования <b>тег</b>"
+        1, "https://t.me/privategroup", "Текст без форматирования <b>тег</b>",
+        expected_peer_id=-1000000000088,
     )
     assert result["message_id"] == 1234
-    assert result["peer_id"] == 88
+    assert result["peer_id"] == -1000000000088
     assert sent["peer"] is entity
     assert sent["message"] == "Текст без форматирования <b>тег</b>"
     assert sent["kwargs"] == {"parse_mode": None, "link_preview": False}
@@ -313,7 +317,41 @@ async def test_send_manual_message_rejects_broadcast_channel(monkeypatch):
     monkeypatch.setattr(management, "isolated_account_client", fake_client)
 
     with pytest.raises(ValueError, match="вещательные каналы"):
-        await management.send_message_to_chat(1, "@broadcast", "hello")
+        await management.preview_message_target(1, "@broadcast")
+    with pytest.raises(ValueError, match="вещательные каналы"):
+        await management.send_message_to_chat(1, "@broadcast", "hello", expected_peer_id=99)
+
+
+@pytest.mark.asyncio
+async def test_manual_send_rejects_reassigned_username_even_with_same_raw_id(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from telethon.tl.types import Channel, ChatPhotoEmpty, User
+
+    from app.telegram_gateway import management
+
+    client = SimpleNamespace(
+        get_entity=AsyncMock(side_effect=[
+            User(id=77, first_name="Первый", username="test"),
+            Channel(id=77, title="Второй", username="test",
+                    megagroup=True, photo=ChatPhotoEmpty(), date=None),
+        ]),
+        send_message=AsyncMock(),
+    )
+
+    @asynccontextmanager
+    async def isolated(_account_id):
+        yield SimpleNamespace(id=1), client
+
+    monkeypatch.setattr(management, "isolated_account_client", isolated)
+    preview = await management.preview_message_target(1, "@test")
+    with pytest.raises(ValueError, match="Адресат изменился"):
+        await management.send_message_to_chat(
+            1, "@test", "hello", expected_peer_id=preview["peer_id"]
+        )
+    client.send_message.assert_not_awaited()
 
 
 class _AsyncNullLock:

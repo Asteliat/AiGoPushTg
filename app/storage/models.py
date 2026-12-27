@@ -30,7 +30,10 @@ class Account(Base):
     ai_agent_id: Mapped[int | None] = mapped_column(ForeignKey("ai_agents.id", ondelete="SET NULL"), nullable=True, index=True)
     persona_id: Mapped[int | None] = mapped_column(ForeignKey("personas.id", ondelete="SET NULL"), nullable=True)
     learning_status: Mapped[str] = mapped_column(String(20), default="idle", server_default="idle", nullable=False)
+    learning_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    learning_agent_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     learning_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    learning_chat_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
     learning_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     learning_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     learning_limit: Mapped[int] = mapped_column(Integer, default=500, server_default="500", nullable=False)
@@ -106,6 +109,7 @@ class ChannelBinding(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
     channel_id: Mapped[int] = mapped_column(BigInteger, index=True)
     discussion_group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     title: Mapped[str] = mapped_column(String(255), default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
     # Deprecated compatibility fields: retained for existing databases, not read by channel processing.
@@ -123,6 +127,8 @@ class ChannelBinding(Base):
     reply_cooldown_seconds_override: Mapped[int | None] = mapped_column(Integer, nullable=True)
     learning_prompt: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
     learning_status: Mapped[str] = mapped_column(String(20), default="idle", server_default="idle", nullable=False)
+    learning_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    learning_agent_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     learning_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     learning_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -147,6 +153,7 @@ class ChannelAnalysis(Base):
     comments_count: Mapped[int] = mapped_column(Integer, default=0)
     should_reply: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     publication_status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending", nullable=False)
+    publication_context: Mapped[str | None] = mapped_column(String(64), nullable=True)
     discussion_group_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     published_comment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     publication_error: Mapped[str] = mapped_column(Text, default="", server_default="", nullable=False)
@@ -243,7 +250,7 @@ class AppSetting(Base):
 
 
 class OutboxNotification(Base):
-    """Durable Telegram notification queue; delivery is retried until acknowledged."""
+    """Notification payloads are cleared after delivery, cancellation or expiry."""
     __tablename__ = "notification_outbox"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

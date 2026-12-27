@@ -18,18 +18,18 @@ _LEGACY_OFF_VALUES = frozenset({"false", "0", "no", "off", "disabled"})
 
 
 async def read_challenge_mode() -> ChallengeMode:
-    """Resolve the configured mode, defaulting to automatic solving."""
+    """Resolve the configured mode, defaulting to operator review."""
     async with SessionFactory() as db:
         setting = await db.get(AppSetting, MODE_SETTING_KEY)
         if setting is not None and setting.value.strip():
-            return parse_challenge_mode(setting.value)
+            return parse_challenge_mode(setting.value, default=ChallengeMode.NOTIFY)
         legacy = await db.get(AppSetting, LEGACY_SETTING_KEY)
     if legacy is None:
-        return ChallengeMode.AUTO
+        return ChallengeMode.NOTIFY
     if legacy.value.strip().casefold() in _LEGACY_OFF_VALUES:
         return ChallengeMode.OFF
-    # The legacy switch only meant "watch for prompts"; watching now means solving.
-    return ChallengeMode.AUTO
+    # The legacy switch only meant "watch for prompts"; watching does not imply consent to act.
+    return ChallengeMode.NOTIFY
 
 
 async def write_challenge_mode(mode: ChallengeMode) -> None:

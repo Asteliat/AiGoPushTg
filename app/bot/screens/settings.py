@@ -23,6 +23,7 @@ from app.services.challenge_monitor import ChallengeMode
 from app.services.challenge_settings import read_challenge_mode
 from app.services.challenge_settings import write_challenge_mode
 from app.storage.db import SessionFactory
+from app.services.notifications import cancel_destination
 from app.storage.models import AppSetting
 from aiogram import F
 from aiogram.fsm.context import FSMContext
@@ -269,7 +270,9 @@ async def logs_menu_text():
     return (
         "🧾 Логи\n\n"
         "Выберите категорию, чтобы добавить или убрать получателя.\n"
-        "Цифра на кнопке — сколько получателей уже добавлено."
+        "Цифра на кнопке — сколько получателей уже добавлено.\n\n"
+        "«Ответы ИИ» включают фрагменты переписки. Выбирайте доверенный чат. "
+        "Текст в очереди удаляется после доставки или через сутки."
     )
 
 
@@ -458,5 +461,6 @@ async def logs_remove_confirm(c: CallbackQuery):
             setting.value = value
         else:
             db.add(AppSetting(key=key, value=value))
+        await cancel_destination(db, category, *destination)
         await db.commit()
     await logs_category(c, category)

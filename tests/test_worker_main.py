@@ -1,31 +1,27 @@
-"""Worker entry point: a failing dependency must not take the process down."""
+"""Worker readiness must reflect completed reconciliations, even after an outage."""
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
-from app.workers import main as worker_main
+from app.workers import manager, redis_keys
 
 
-class FlakyRedis:
-    def __init__(self) -> None:
-        self.calls = 0
+@pytest.mark.asyncio
+async def test_heartbeat_requires_a_successful_reconciliation(monkeypatch):
+    beat = AsyncMock(side_effect=[ConnectionError("Redis unavailable"), True])
+    worker = SimpleNamespace(redis=SimpleNamespace(set=beat))
+    reconcile = AsyncMock(side_effect=[
+        RuntimeError("database unavailable"), None, None, asyncio.CancelledError(),
+    ])
+    monkeypatch.setattr(manager, "manager_iteration", reconcile)
+    monkeypatch.setattr(manager, "_MANAGER_INTERVAL", 0)
 
-    async def set(self, key, value, ex=None):
-        self.calls += 1
-        if self.calls == 1:
-            raise ConnectionError("redis is down")
-        return True
-
-
-async def test_heartbeat_survives_a_redis_failure(monkeypatch) -> None:
-    monkeypatch.setattr(worker_main, "_HEARTBEAT_INTERVAL_SECONDS", 0.01)
-    redis = FlakyRedis()
-
-    task = asyncio.create_task(worker_main.heartbeat(redis))
-    await asyncio.sleep(0.05)
-    task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await manager.manager_loop(worker, object())
 
-    assert redis.calls >= 2, "the loop must keep beating after a failure"
+    assert reconcile.await_count == 4
+    assert beat.await_count == 2
+    beat.assert_awaited_with(redis_keys.WORKER_HEARTBEAT, "ok", ex=60)

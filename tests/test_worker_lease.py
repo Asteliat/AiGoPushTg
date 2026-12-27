@@ -132,3 +132,24 @@ async def test_release_without_token_does_nothing() -> None:
     await release_session_lease(worker, 5)
 
     assert redis.evals == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hung", [True, False])
+async def test_redis_outage_disconnects_before_an_unconfirmed_lease_can_be_reused(monkeypatch, hung):
+    monkeypatch.setattr(redis_keys, "SESSION_LEASE_RENEW_SECONDS", 0.005)
+    monkeypatch.setattr(redis_keys, "SESSION_LEASE_TTL_SECONDS", 0.1)
+    worker = make_worker()
+    client = FakeClient()
+    calls = []
+
+    async def unavailable(*args):
+        calls.append(True)
+        if hung:
+            await asyncio.Event().wait()
+        raise ConnectionError("Redis unavailable")
+
+    worker.redis.eval = unavailable
+    await asyncio.wait_for(maintain_session_lease(worker, 1, "token", client), timeout=1)
+    assert calls
+    assert client.disconnected

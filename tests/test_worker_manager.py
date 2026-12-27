@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from telethon.errors import FloodWaitError
 
 from app.storage.models import ChatBinding
 from app.workers import manager as manager_module
@@ -79,6 +80,7 @@ async def test_new_active_account_is_connected(no_side_effects) -> None:
     await manager_iteration(
         worker, connector, session_factory=make_factory([account]), now=NOW
     )
+    await worker.connection_tasks[1]
 
     assert connector.connected == [account]
     assert 1 not in worker.clients
@@ -153,6 +155,7 @@ async def test_old_discovery_refreshes_labels_in_the_same_dict(no_side_effects, 
     await manager_iteration(
         worker, ConnectorRecorder(), session_factory=make_factory([make_account(1)]), now=NOW
     )
+    await worker.discovery_tasks[1]
 
     assert syncs == [1]
     # Handlers keep a reference to this dict, so it must be updated in place.
@@ -208,9 +211,15 @@ async def test_stopping_account_without_client_is_finalized(no_side_effects) -> 
         worker, ConnectorRecorder(), session_factory=make_factory([account]), now=NOW
     )
 
+    await worker.learning_tasks[1]
     assert no_side_effects.finalized, "learning buffer must be finalized"
     assert no_side_effects.finalized[0]["aid"] == 1
-    assert account.learning_status == "idle"
+    # The finalizer owns the DB transition. The manager must pass the exact
+    # job identifier and must not overwrite a newer job on the detached row.
+    assert no_side_effects.finalized[0]["key"] == (
+        f"aigopushtg:learning:1:{int(account.learning_started_at.timestamp() * 1_000_000)}"
+    )
+    assert account.learning_status == "stopping"
 
 
 @pytest.mark.asyncio
@@ -253,3 +262,79 @@ async def test_dropped_account_monitor_is_stopped(no_side_effects) -> None:
 
     assert monitor.cancelled == 1
     assert 1 not in worker.monitors
+
+
+@pytest.mark.asyncio
+async def test_slow_discovery_preserves_labels_and_does_not_block_another_account(monkeypatch):
+    worker = make_worker()
+    worker.clients[1] = FakeTelethonClient(connected=True)
+    labels = worker.watched[1] = {10: "Выбранный чат"}
+    binding = ChatBinding(account_id=1, chat_id=10, title=labels[10], enabled=True)
+    accounts = [make_account(1), make_account(2)]
+    connector = ConnectorRecorder()
+    blocked = asyncio.Event()
+
+    async def slow_sync(*args, **kwargs):
+        await blocked.wait()
+        return {20: "Другой чат"}
+
+    monkeypatch.setattr(manager_module, "sync_account_dialogs", slow_sync)
+    try:
+        await asyncio.wait_for(manager_iteration(
+            worker, connector, session_factory=make_factory(accounts, [binding]), now=NOW,
+        ), timeout=1)
+        await worker.connection_tasks[2]
+        assert connector.connected == [accounts[1]]
+        assert labels == {10: "Выбранный чат"}
+        discovery = worker.discovery_tasks[1]
+        await manager_iteration(
+            worker, connector, session_factory=make_factory(accounts, [binding]), now=NOW,
+        )
+        assert worker.discovery_tasks[1] is discovery
+        blocked.set()
+        await discovery
+        assert labels == {20: "Другой чат"}
+    finally:
+        await worker.cancel_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_flood_wait_does_not_shorten_telegram_deadline(monkeypatch):
+    worker = make_worker()
+    worker.clients[1] = FakeTelethonClient(connected=True)
+    account = make_account(1)
+
+    async def delayed(*args, **kwargs):
+        raise FloodWaitError(request=None, capture=900)
+
+    monkeypatch.setattr(manager_module, "sync_account_dialogs", delayed)
+    now = datetime.now(timezone.utc)
+    await manager_iteration(worker, ConnectorRecorder(), session_factory=make_factory([account]), now=now)
+    discovery = worker.discovery_tasks[1]
+    await discovery
+    assert worker.discovery_after[1] >= now + timedelta(seconds=900)
+    await manager_iteration(
+        worker, ConnectorRecorder(), session_factory=make_factory([account]),
+        now=now + timedelta(seconds=700),
+    )
+    assert worker.discovery_tasks[1] is discovery
+
+
+@pytest.mark.asyncio
+async def test_pausing_account_cancels_pending_connect():
+    worker = make_worker()
+    started = asyncio.Event()
+
+    async def hang(account):
+        started.set()
+        await asyncio.Event().wait()
+
+    connector = SimpleNamespace(connect=hang)
+    account = make_account(1)
+    await manager_iteration(worker, connector, session_factory=make_factory([account]), now=NOW)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task = worker.connection_tasks[1]
+    account.manual_pause = True
+    await manager_iteration(worker, connector, session_factory=make_factory([account]), now=NOW)
+    assert task.cancelled()
+    assert not worker.connection_tasks

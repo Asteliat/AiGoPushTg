@@ -33,20 +33,32 @@ def schedule_reconnect(worker: WorkerState, account_id: int) -> None:
 
 
 async def maintain_session_lease(
-    worker: WorkerState, account_id: int, token: str, client
+    worker: WorkerState, account_id: int, token: str, client, *, acquired_at: float | None = None
 ) -> None:
-    """Renew the lease; disconnect the client as soon as the lease is lost."""
+    """Disconnect before the last confirmed TTL runs out, including network partitions."""
     key = redis_keys.session_lease(account_id)
+    loop = asyncio.get_running_loop()
+    # Measure from the start of SET/EVAL, not from a possibly delayed response.
+    # Leave 10% of the TTL for shutting down the Telethon client.
+    safe_window = redis_keys.SESSION_LEASE_TTL_SECONDS * 0.9
+    deadline = (loop.time() if acquired_at is None else acquired_at) + safe_window
     while True:
-        await asyncio.sleep(redis_keys.SESSION_LEASE_RENEW_SECONDS)
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(redis_keys.SESSION_LEASE_RENEW_SECONDS, remaining))
+        started = loop.time()
+        if started >= deadline:
+            break
         try:
-            renewed = await worker.redis.eval(
-                redis_keys.CAS_EXPIRE,
-                1,
-                key,
-                token,
-                redis_keys.SESSION_LEASE_TTL_SECONDS,
-            )
+            async with asyncio.timeout_at(min(deadline, started + 5)):
+                renewed = await worker.redis.eval(
+                    redis_keys.CAS_EXPIRE,
+                    1,
+                    key,
+                    token,
+                    redis_keys.SESSION_LEASE_TTL_SECONDS,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -55,14 +67,15 @@ async def maintain_session_lease(
             )
             continue
         if not renewed:
-            _logger.error(
-                "Telegram session lease lost for account %s on worker %s; disconnecting",
-                account_id,
-                worker.worker_instance_id,
-            )
-            if client.is_connected():
-                await client.disconnect()
-            return
+            break
+        deadline = started + safe_window
+    _logger.error(
+        "Telegram session lease lost or unconfirmed for account %s on worker %s; disconnecting",
+        account_id,
+        worker.worker_instance_id,
+    )
+    if client.is_connected():
+        await client.disconnect()
 
 
 async def release_session_lease(worker: WorkerState, account_id: int) -> None:

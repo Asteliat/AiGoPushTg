@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import secrets
-import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -32,41 +31,11 @@ from app.storage.db import SessionFactory, engine
 from app.storage.models import Account, ChatBinding
 from app.telegram_gateway.proxy import telethon_proxy
 from app.telegram_gateway.session import configure_telethon_sqlite_session
+from app.telegram_gateway.session import copy_sqlite_session as _copy_sqlite_session
 
 
 _ACCOUNT_LOCKS: dict[int, asyncio.Lock] = {}
 cfg = get_settings()
-
-
-def _copy_sqlite_session(source_path: str, snapshot_path: str) -> None:
-    """Create and integrity-check a private SQLite session snapshot with bounded busy retries."""
-    last_error: Exception | None = None
-    for attempt in range(5):
-        source_db = None
-        snapshot_db = None
-        try:
-            source_db = sqlite3.connect(source_path, timeout=30)
-            snapshot_db = sqlite3.connect(snapshot_path, timeout=30)
-            source_db.execute("PRAGMA busy_timeout = 30000")
-            snapshot_db.execute("PRAGMA busy_timeout = 30000")
-            source_db.backup(snapshot_db, pages=128, sleep=0.05)
-            check = snapshot_db.execute("PRAGMA quick_check").fetchone()
-            if not check or check[0] != "ok":
-                raise sqlite3.DatabaseError("SQLite snapshot integrity check failed.")
-            return
-        except sqlite3.OperationalError as exc:
-            last_error = exc
-            message = str(exc).lower()
-            if attempt == 4 or not any(word in message for word in ("locked", "busy")):
-                raise RuntimeError(f"Не удалось безопасно скопировать SQLite-сессию: {exc}") from exc
-            time.sleep(min(0.25 * (2 ** attempt), 2.0))
-        finally:
-            if snapshot_db is not None:
-                snapshot_db.close()
-            if source_db is not None:
-                source_db.close()
-    if last_error is not None:
-        raise RuntimeError(f"Не удалось создать снимок сессии: {last_error}") from last_error
 
 
 @asynccontextmanager
@@ -465,6 +434,13 @@ async def _resolve_manual_message_peer(client, account_id: int, peer):
     raise ValueError("Telegram не вернул объект чата. Проверьте ID и членство аккаунта.")
 
 
+def _manual_peer_id(entity) -> int:
+    """Marked IDs distinguish a user, a basic group and a channel with the same raw ID."""
+    if getattr(entity, "broadcast", False) and not getattr(entity, "megagroup", False):
+        raise ValueError("Отправка в вещательные каналы отключена. Выберите группу или личный диалог.")
+    return int(utils.get_peer_id(entity))
+
+
 async def preview_message_target(account_id: int, target: str) -> dict:
     """Resolve one explicitly selected Telegram peer before a manual message is sent."""
     value = _normalize_manual_message_target(target)
@@ -485,7 +461,7 @@ async def preview_message_target(account_id: int, target: str) -> dict:
                 or getattr(entity, "gigagroup", False)
                 or entity.__class__.__name__ in {"Chat", "InputPeerChat", "InputPeerChannel"}
             ) else "личный чат"
-            peer_id = int(getattr(entity, "id", value))
+            peer_id = _manual_peer_id(entity)
             return {
                 "title": str(title)[:200],
                 "peer_id": peer_id,
@@ -494,7 +470,9 @@ async def preview_message_target(account_id: int, target: str) -> dict:
             }
 
 
-async def send_message_to_chat(account_id: int, target: str, message: str) -> dict:
+async def send_message_to_chat(
+    account_id: int, target: str, message: str, *, expected_peer_id: int
+) -> dict:
     """Send one operator-authored message to one explicitly resolved Telegram chat."""
     value = str(message or "").strip()
     if not value:
@@ -505,14 +483,15 @@ async def send_message_to_chat(account_id: int, target: str, message: str) -> di
     async with _account_lock(account_id):
         async with isolated_account_client(account_id) as (_account, client):
             entity, saved_title = await _resolve_manual_message_peer(client, account_id, peer)
-            if bool(getattr(entity, "broadcast", False)) and not bool(getattr(entity, "megagroup", False)):
-                raise ValueError("Отправка в вещательные каналы отключена. Выберите группу или личный диалог.")
+            peer_id = _manual_peer_id(entity)
+            if peer_id != expected_peer_id:
+                raise ValueError("Адресат изменился после предпросмотра. Выберите чат заново.")
             sent = await client.send_message(entity, value, parse_mode=None, link_preview=False)
             if sent is None or getattr(sent, "id", None) is None:
                 raise RuntimeError("Telegram не вернул подтверждение отправленного сообщения.")
             return {
                 "message_id": int(sent.id),
-                "peer_id": int(getattr(entity, "id", peer)),
+                "peer_id": peer_id,
                 "title": str(
                     getattr(entity, "title", None)
                     or saved_title

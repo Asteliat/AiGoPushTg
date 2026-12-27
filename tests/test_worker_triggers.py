@@ -4,10 +4,11 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 from telethon.errors import FloodWaitError
 
-from app.storage.models import TriggerRule
+from app.storage.models import AIAgent, AppSetting, TriggerRule
 from app.workers import redis_keys
 from app.workers import state as state_module
 from app.workers import trigger_replies as trigger_module
+from app.workers.send_policy import reply_allowed
 from app.workers.state import WorkerState
 from app.workers.trigger_replies import process_trigger_message
 from tests.fakes import (
@@ -44,8 +45,15 @@ class Env:
         allowed=True,
         draft="Здравствуйте!",
     ) -> None:
-        self.account = make_account(1, reply_mode=reply_mode, ai_agent_id=2)
-        self.factory = FakeSessionFactory({("Account", 1): self.account})
+        self.account = make_account(1, reply_mode=reply_mode, ai_agent_id=2, ai_enabled=True)
+        self.factory = FakeSessionFactory({
+            ("Account", 1): self.account,
+            ("AIAgent", 2): AIAgent(id=2, enabled=True),
+            ("AIAgent", 3): AIAgent(id=3, enabled=True),
+            ("AppSetting", "log_chat_ids_replies"): AppSetting(key="log_chat_ids_replies", value="7"),
+            ("AppSetting", "ai_global_enabled"): AppSetting(key="ai_global_enabled", value="true"),
+        })
+        self.factory.scalars_by_entity["ChatBinding"] = SimpleNamespace(enabled=True)
         self.factory.scalar_rows = list(rules if rules is not None else [make_rule()])
         self.db = self.factory()
         self.redis = FakeRedis()
@@ -70,8 +78,8 @@ class Env:
         self.generated.append(kwargs)
         return SimpleNamespace(proposed_text=self.draft_text)
 
-    async def send_allowed(self, *_args, **_kwargs):
-        return self.allowed
+    async def send_allowed(self, *args, **kwargs):
+        return self.allowed and await reply_allowed(*args, **kwargs)
 
     async def run(self):
         return await process_trigger_message(
@@ -84,6 +92,7 @@ class Env:
             worker=self.worker,
             generate=self.generate,
             send_allowed=self.send_allowed,
+            session_factory=self.factory,
         )
 
 
@@ -215,3 +224,55 @@ async def test_cooldown_timers_are_stored_after_the_reply(logs) -> None:
 
     assert env.redis.expires[redis_keys.trigger_cooldown(1, 11)] == 300
     assert env.redis.expires[redis_keys.trigger_message_cooldown(1)] == 60
+
+
+@pytest.mark.asyncio
+async def test_manual_trigger_without_destination_skips_generation(logs, caplog):
+    env = Env()
+    del env.factory.objects["AppSetting", "log_chat_ids_replies"]
+    assert await env.run()
+    assert not env.generated
+    assert not logs
+    assert "No destination" in caplog.text
+    assert env.event.message.message not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["mode", "agent", "chat", "rule"])
+async def test_trigger_is_cancelled_when_settings_change_during_generation(logs, change):
+    env = Env(reply_mode="manual" if change == "mode" else "automatic")
+    generate = env.generate
+
+    async def update_during_generation(db, **kwargs):
+        draft = await generate(db, **kwargs)
+        if change == "mode":
+            env.account.reply_mode = "automatic"
+        elif change == "agent":
+            env.account.ai_agent_id = 3
+        elif change == "chat":
+            env.factory.scalars_by_entity["ChatBinding"].enabled = False
+        else:
+            env.factory.scalar_rows[0].response_instructions = "Новое правило"
+        return draft
+
+    env.generate = update_during_generation
+    assert await env.run()
+    assert len(env.generated) == 1
+    assert not env.event.replies
+    assert env.factory.added[0].status == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_trigger_disabled_during_flood_wait_cancels_retry(logs):
+    env = Env(reply_mode="automatic")
+    attempts = []
+
+    async def flood(text):
+        attempts.append(text)
+        env.factory.scalar_rows[0].enabled = False
+        raise FloodWaitError(request=None, capture=1)
+
+    env.event.reply = flood
+    assert await env.run()
+    assert len(attempts) == 1
+    assert env.factory.added[0].status == "cancelled"

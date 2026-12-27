@@ -133,7 +133,7 @@ class FakeSession:
     async def __aexit__(self, *_exc):
         return False
 
-    async def get(self, model, key):
+    async def get(self, model, key, *, with_for_update=False):
         try:
             normalized = int(key)
         except (TypeError, ValueError):

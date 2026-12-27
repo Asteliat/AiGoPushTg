@@ -12,7 +12,7 @@ from app.telegram_gateway.proxy import telethon_proxy
 from app.telegram_gateway.session import configure_telethon_sqlite_session
 from app.workers import redis_keys
 from app.workers.account_status import set_connection_status
-from app.workers.dialogs_sync import sync_account_dialogs
+from app.workers.dialogs_sync import read_dialog_labels
 from app.workers.lease import lease_owner, maintain_session_lease, schedule_reconnect
 
 
@@ -57,7 +57,15 @@ class AccountConnector:
 
         lease_key = redis_keys.session_lease(account.id)
         lease_token = f"{worker.worker_instance_id}|{secrets.token_urlsafe(24)}"
-        lease_acquired = bool(await worker.redis.set(lease_key, lease_token, nx=True, ex=90))
+
+        async def acquire():
+            started = asyncio.get_running_loop().time()
+            acquired = await worker.redis.set(
+                lease_key, lease_token, nx=True, ex=redis_keys.SESSION_LEASE_TTL_SECONDS
+            )
+            return bool(acquired), started
+
+        lease_acquired, acquired_at = await acquire()
         if not lease_acquired:
             current_lease = await worker.redis.get(lease_key)
             owner_text = str(current_lease or "")
@@ -75,9 +83,7 @@ class AccountConnector:
                         "Cleared stale self-owned Telegram session lease: account=%s worker=%s",
                         account.id, worker.worker_instance_id,
                     )
-                    lease_acquired = bool(await worker.redis.set(
-                        lease_key, lease_token, nx=True, ex=90
-                    ))
+                    lease_acquired, acquired_at = await acquire()
 
             if not lease_acquired:
                 logging.warning(
@@ -106,7 +112,8 @@ class AccountConnector:
                 )
 
         try:
-            await set_connection_status(account.id, "connecting")
+            async with asyncio.timeout_at(acquired_at + redis_keys.SESSION_LEASE_TTL_SECONDS * 0.9):
+                await set_connection_status(account.id, "connecting")
             client = self._client_factory(
                 account.session_path,
                 worker.cfg.telegram_api_id,
@@ -115,13 +122,41 @@ class AccountConnector:
                 connection_retries=5,
                 retry_delay=2,
                 auto_reconnect=True,
+                # Surface even short waits so sends re-check policy before retrying.
+                flood_sleep_threshold=0,
             )
             configure_telethon_sqlite_session(client)
             lease_task = asyncio.create_task(
-                maintain_session_lease(worker, account.id, lease_token, client)
+                maintain_session_lease(
+                    worker, account.id, lease_token, client, acquired_at=acquired_at
+                )
             )
-            await client.connect()
-            if not await client.is_user_authorized():
+
+            async def prepare_client():
+                await client.connect()
+                if not await client.is_user_authorized():
+                    return None
+                # Discovery runs independently. Existing dialogs work immediately.
+                labels = await read_dialog_labels(account.id)
+                await set_connection_status(account.id, "connected")
+                await worker.send_log(
+                    f"🟢 Аккаунт подключён: {account.display_name} (#{account.id}). "
+                    f"Отслеживается чатов: {len(labels)}.",
+                    category="main",
+                )
+                return labels
+
+            opening = asyncio.create_task(prepare_client())
+            try:
+                await asyncio.wait((opening, lease_task), return_when=asyncio.FIRST_COMPLETED)
+                if lease_task.done():
+                    raise ConnectionError("Telegram session lease lost while connecting")
+                labels = opening.result()
+            finally:
+                if not opening.done():
+                    opening.cancel()
+                    await asyncio.gather(opening, return_exceptions=True)
+            if labels is None:
                 logging.error("Account %s session is unauthorized", account.id)
                 await set_connection_status(account.id, "unauthorized")
                 if client.is_connected():
@@ -130,10 +165,6 @@ class AccountConnector:
                 schedule_reconnect(worker, account.id)
                 return
 
-            labels = await sync_account_dialogs(
-                client, account.id, last_discovery=worker.last_discovery
-            )
-            await set_connection_status(account.id, "connected")
             worker.watched[account.id] = labels
             client.add_event_handler(
                 lambda event, aid=account.id, labels=labels: self._on_message(
@@ -143,13 +174,14 @@ class AccountConnector:
             )
             self._challenge_watcher.install(client, account)
 
-            async def route_discussion_reply(event, channel_title, extra_context):
+            async def route_discussion_reply(event, channel_title, extra_context, *, channel_id):
                 await self._on_message(
                     event,
                     aid=account.id,
                     labels=worker.watched.get(account.id, {}),
                     worker=worker,
                     allow_unbound=True,
+                    channel_id=channel_id,
                     forced_label=f"Обсуждение канала · {channel_title}",
                     extra_context=extra_context,
                     force_addressed=True,
@@ -158,11 +190,6 @@ class AccountConnector:
             worker.monitors[account.id] = self._install_monitor(
                 client, account.id, worker.redis, worker.send_log,
                 route_chat_reply=route_discussion_reply,
-            )
-            await worker.send_log(
-                f"🟢 Аккаунт подключён: {account.display_name} (#{account.id}). "
-                f"Отслеживается чатов: {len(labels)}.",
-                category="main",
             )
             worker.clients[account.id] = client
             worker.tasks[account.id] = asyncio.create_task(client.run_until_disconnected())

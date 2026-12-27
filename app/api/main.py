@@ -15,9 +15,7 @@ settings = get_settings()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     cfg = get_settings()
-    cfg.validate_production()
-    cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    (cfg.data_dir / "sessions").mkdir(parents=True, exist_ok=True)
+    cfg.validate_production("api")
     yield
     await engine.dispose()
 

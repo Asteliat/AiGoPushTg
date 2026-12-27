@@ -36,7 +36,8 @@ async def process_static_autoresponder(
         f"autoresponder.{aid}.response",
         f"autoresponder.{aid}.cooldown_seconds",
     ]
-    rows = (await db.scalars(select(AppSetting).where(AppSetting.key.in_(keys)))).all()
+    query = select(AppSetting).where(AppSetting.key.in_(keys))
+    rows = (await db.scalars(query)).all()
     values = {row.key: row.value for row in rows}
     if values.get(keys[0], "false").lower() not in _TRUTHY:
         return False
@@ -52,19 +53,13 @@ async def process_static_autoresponder(
     if terms and not any(term in folded for term in terms):
         return False
 
+    # Release the read connection before doing Redis and Telegram I/O.
+    await db.commit()
     # Reserve the message before sending so a worker reconnect cannot double-reply.
     dedupe_key = redis_keys.autoresponder_message(aid, int(event.chat_id), int(event.message.id))
     reserved = await redis.set(dedupe_key, "1", nx=True, ex=_MESSAGE_DEDUPE_TTL)
     if not reserved:
         return True
-
-    # Re-read the account immediately before the side effect. AI-enabled accounts
-    # must never receive this static responder, even if the setting changed mid-event.
-    async with session_factory() as check_db:
-        fresh = await check_db.get(Account, aid)
-        if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled:
-            await redis.delete(dedupe_key)
-            return False
 
     try:
         cooldown = max(0, min(86400, int(values.get(keys[3], "0") or 0)))
@@ -75,6 +70,12 @@ async def process_static_autoresponder(
         allowed = await redis.set(cooldown_key, "1", nx=True, ex=cooldown)
         if not allowed:
             return True
+    async with session_factory() as check_db:
+        fresh = await check_db.get(Account, aid)
+        settings = {row.key: row.value for row in (await check_db.scalars(query)).all()}
+    if not fresh or not fresh.enabled or fresh.manual_pause or fresh.ai_enabled or settings != values:
+        await redis.delete(dedupe_key)
+        return False
     try:
         await event.client.send_message(
             int(event.chat_id), response[:4096], reply_to=int(event.message.id)

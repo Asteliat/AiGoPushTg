@@ -18,14 +18,17 @@ from app.services.secrets import read_api_key
 from app.storage.db import SessionFactory
 from app.storage.models import AIAgent
 from app.storage.models import Account
-from app.storage.models import ChannelBinding
-from app.storage.models import ChatBinding
+from app.services.learning_access import approval_token, chat_scope, reset_learning, selected_chats
+from app.settings import get_settings
+from app.workers.redis_keys import learning_buffer
+from redis.asyncio import Redis
+from urllib.parse import urlsplit
+import logging
 from aiogram import F
 from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone
-from sqlalchemy import select
 
 
 @router.callback_query(F.data.startswith("acc:learnprompt:"))
@@ -48,7 +51,7 @@ async def acc_learning_prompt(c, account_id: int | None = None):
     training_stopping = account.learning_status == "stopping"
     buttons = [[("✏️ Редактировать контекст", f"acc:context:edit:{aid}")]]
     if training_active:
-        buttons.append([("⏹ Остановить обучение", f"learn:stop:{aid}")])
+        buttons.append([("⏹ Завершить со сводкой", f"learn:stop:{aid}")])
     elif not training_stopping:
         buttons.append([("🧠 Запустить / повторить обучение", f"acc:learn:{aid}")])
     if prompt.strip() and not training_active and not training_stopping:
@@ -235,41 +238,19 @@ async def acc_learning_menu(c, account_id: int | None = None):
     aid = account_id if account_id is not None else int(c.data.split(":")[2])
     async with SessionFactory() as db:
         account = await db.get(Account, aid)
-        active_chat_ids = list(
-            (
-                await db.scalars(
-                    select(ChatBinding.chat_id).where(
-                        ChatBinding.account_id == aid, ChatBinding.enabled.is_(True)
-                    )
-                )
-            ).all()
-        )
-        discussion_ids = set(
-            (
-                await db.scalars(
-                    select(ChannelBinding.discussion_group_id).where(
-                        ChannelBinding.account_id == aid,
-                        ChannelBinding.discussion_group_id.is_not(None),
-                    )
-                )
-            ).all()
-        )
-        channel_ids = set(
-            (
-                await db.scalars(
-                    select(ChannelBinding.channel_id).where(ChannelBinding.account_id == aid)
-                )
-            ).all()
-        )
-        excluded_chat_ids = discussion_ids | channel_ids
-        chat_count = sum(1 for chat_id in active_chat_ids if chat_id not in excluded_chat_ids)
-        enabled_agent = await db.scalar(select(AIAgent.id).where(AIAgent.enabled.is_(True)))
+        chat_count = len(await selected_chats(db, aid))
+        agent = await db.get(AIAgent, account.ai_agent_id) if account and account.ai_agent_id else None
+        enabled_agent = agent and agent.enabled and read_api_key(agent).strip()
         ai_on = await global_ai_enabled(db)
     if not account:
         await c.answer("Аккаунт не найден", show_alert=True)
         return
     learning = account.learning_status in {"training", "stopping"}
     requirements = []
+    if not get_settings().history_learning_enabled:
+        requirements.append("сбор истории отключён на сервере. Можно задать контекст вручную")
+    if not account.ai_enabled:
+        requirements.append("включите ИИ аккаунта")
     if not account.enabled:
         requirements.append("включите аккаунт")
     if account.manual_pause:
@@ -300,139 +281,100 @@ async def acc_learning_menu(c, account_id: int | None = None):
         ]
     rows = [[("🧠 Контекст обучения", f"acc:learnprompt:{aid}")]]
     if learning:
-        rows.append([("⏹ Остановить обучение", f"learn:stop:{aid}")])
+        if account.learning_status == "training":
+            rows.append([("⏹ Завершить со сводкой", f"learn:stop:{aid}")])
+        rows.append([("Отменить и удалить буфер", f"learn:discard:{aid}")])
     elif not requirements:
         rows.append([("▶️ Запустить автообучение", f"learn:confirm:{aid}")])
     await edit(c, "\n".join(lines), kb(rows))
 
 
 @router.callback_query(F.data.startswith("learn:confirm:"))
+@router.callback_query(F.data.startswith("learn:start:"))
 async def acc_learning_confirm(c):
     if not await check_cb(c):
         return
-    aid = int(c.data.split(":")[2])
-    buttons = [
-        [("Запустить · 500 сообщений", f"learn:start:{aid}:500")],
-        [("Запустить · 1000 сообщений", f"learn:start:{aid}:1000")],
-    ]
-    await edit(
-        c,
-        f"🧠 Запуск обучения · #{aid}\n\nВыберите число сообщений из активных чатов. Нажимая кнопку, вы подтверждаете право передать их ИИ-провайдеру. После обучения временные данные удаляются.",
-        kb(buttons),
-        cancel_to=f"acc:learn:{aid}",
-    )
-
-
-@router.callback_query(F.data.startswith("learn:start:"))
-async def acc_learning_start(c):
-    if not await check_cb(c):
+    if not get_settings().history_learning_enabled:
+        await c.answer("Сбор истории отключён на сервере.", show_alert=True)
         return
-    _, _, aid_s, limit_s = c.data.split(":")
-    aid, limit = int(aid_s), int(limit_s)
-    if limit not in {500, 1000}:
-        await c.answer("Недопустимый лимит", show_alert=True)
-        return
-    now = datetime.now(timezone.utc)
+    parts = c.data.split(":")
+    aid = int(parts[2])
     async with SessionFactory() as db:
-        account = await db.get(Account, aid)
-        chats = list(
-            (
-                await db.scalars(
-                    select(ChatBinding).where(
-                        ChatBinding.account_id == aid, ChatBinding.enabled.is_(True)
-                    )
-                )
-            ).all()
-        )
-        discussion_ids = set(
-            (
-                await db.scalars(
-                    select(ChannelBinding.discussion_group_id).where(
-                        ChannelBinding.account_id == aid,
-                        ChannelBinding.discussion_group_id.is_not(None),
-                    )
-                )
-            ).all()
-        )
-        channel_ids = set(
-            (
-                await db.scalars(
-                    select(ChannelBinding.channel_id).where(ChannelBinding.account_id == aid)
-                )
-            ).all()
-        )
-        excluded_chat_ids = discussion_ids | channel_ids
-        chats = [binding for binding in chats if int(binding.chat_id) not in excluded_chat_ids]
-        if not account or not account.enabled:
-            await c.answer("Аккаунт не найден или выключен", show_alert=True)
+        account = await db.get(Account, aid, with_for_update=True)
+        if not (account and account.enabled and not account.manual_pause and account.ai_enabled
+                and account.reply_mode == "manual" and account.learning_status == "idle"
+                and account.ai_agent_id and await global_ai_enabled(db)):
+            await c.answer("Проверьте режим, состояние аккаунта и настройки ИИ.", show_alert=True)
             return
-        if account.manual_pause:
-            await c.answer("Сначала возобновите работу аккаунта.", show_alert=True)
+        agent = await db.get(AIAgent, account.ai_agent_id)
+        chats = await selected_chats(db, aid)
+        if not (chats and agent and agent.enabled and agent.base_url and read_api_key(agent).strip()):
+            await c.answer("Сначала выберите чаты и настройте агента.", show_alert=True)
             return
-        if not chats:
-            await c.answer(
-                "Список диалогов ещё не загружен. Откройте «Чаты аккаунта» и повторите попытку.",
-                show_alert=True,
+        scope = chat_scope(chats)
+        token = approval_token(aid, agent, scope)
+        if parts[1] == "confirm":
+            try:
+                host = urlsplit(agent.base_url).hostname
+            except ValueError:
+                host = None
+            if not host:
+                await c.answer("Проверьте адрес ИИ-провайдера.", show_alert=True)
+                return
+            titles = ", ".join(b.title for b in chats)
+            if len(titles) > 2500:
+                await c.answer("Сократите выбор для проверки полного списка чатов.", show_alert=True)
+                return
+            await edit(
+                c,
+                f"🧠 Обучение аккаунта #{aid} · {len(chats)} чатов\n{titles}\n\n"
+                f"Текст сообщений получит агент «{agent.name}» на сервере {host}. "
+                "До трёх дней собирается выборка из истории и новых сообщений. "
+                "Итоговая сводка будет доступна аккаунту. "
+                "Запускайте только для разрешённых данных с действующими согласиями всех участников.",
+                kb([[(f"Подтверждаю · до {limit} сообщений", f"learn:start:{aid}:{limit}:{token}")]
+                    for limit in (500, 1000)]),
+                cancel_to=f"acc:learn:{aid}",
             )
             return
-        if account.learning_status in {"training", "stopping"}:
-            await c.answer("Обучение уже запущено", show_alert=True)
+        if len(parts) != 5 or parts[3] not in {"500", "1000"} or parts[4] != token:
+            await c.answer("Настройки изменились. Подтвердите заново.", show_alert=True)
             return
-        if account.reply_mode != "manual":
-            await c.answer(
-                "Перед обучением переключите режим ответов на «Ручной».", show_alert=True
-            )
-            return
-        if not await global_ai_enabled(db):
-            await c.answer("Сначала включите глобальный ИИ", show_alert=True)
-            return
-        agent = await db.get(AIAgent, account.ai_agent_id) if account.ai_agent_id else None
-        if not agent or not agent.enabled or not read_api_key(agent).strip():
-            agent = await db.scalar(
-                select(AIAgent)
-                .where(AIAgent.enabled.is_(True), AIAgent.is_default.is_(True))
-                .order_by(AIAgent.id)
-            )
-        if not agent or not agent.enabled or not read_api_key(agent).strip():
-            agent = await db.scalar(
-                select(AIAgent).where(AIAgent.enabled.is_(True)).order_by(AIAgent.id)
-            )
-        if not agent or not read_api_key(agent).strip():
-            await c.answer("Настройте включённого ИИ-агента с API-ключом", show_alert=True)
-            return
+        now = datetime.now(timezone.utc)
+        account.learning_agent_id, account.learning_agent_url = agent.id, agent.base_url
+        account.learning_chat_ids = scope
         account.learning_status = "training"
         account.learning_started_at = now
-        from datetime import timedelta
-
         account.learning_ends_at = now + timedelta(days=3)
-        account.learning_limit = limit
+        account.learning_limit = int(parts[3])
         await db.commit()
-    await edit(
-        c,
-        f"🧠 Обучение аккаунта #{aid} запущено. Лимит: {limit} сообщений. Автоостановка — через 3 дня.",
-        kb(
-            [
-                [("⏹ Закончить обучение", f"learn:stop:{aid}")],
-            ]
-        ),
-    )
+    await acc_learning_menu(c, aid)
 
 
 @router.callback_query(F.data.startswith("learn:stop:"))
+@router.callback_query(F.data.startswith("learn:discard:"))
 async def acc_learning_stop(c):
     if not await check_cb(c):
         return
     aid = int(c.data.split(":")[2])
+    discard = c.data.startswith("learn:discard:")
     async with SessionFactory() as db:
-        account = await db.get(Account, aid)
-        if not account:
-            await c.answer("Аккаунт не найден", show_alert=True)
+        account = await db.get(Account, aid, with_for_update=True)
+        if not account or account.learning_status not in {"training", "stopping"}:
+            await c.answer("Нет активного обучения.", show_alert=True)
             return
-        if account.learning_status == "training":
+        started = account.learning_started_at
+        if discard:
+            reset_learning(account)
+        else:
             account.learning_status = "stopping"
-            await db.commit()
-    await edit(
-        c,
-        f"⏳ Обучение аккаунта #{aid} останавливается. После сводки временные сообщения будут удалены.",
-        kb([]),
-    )
+        await db.commit()
+    if discard and started:
+        try:
+            async with Redis.from_url(get_settings().redis_url, socket_timeout=3) as redis:
+                await redis.delete(learning_buffer(aid, int(started.timestamp() * 1_000_000)))
+        except Exception:
+            logging.exception("Could not clear the cancelled learning buffer for account %s", aid)
+            await edit(c, "Обучение отменено. Redis недоступен, проверьте удаление буфера.", kb([]))
+            return
+    await acc_learning_menu(c, aid)

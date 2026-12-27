@@ -57,8 +57,6 @@ _CHALLENGE_MODE_LABELS = {
     ChallengeMode.OFF: "выключены",
 }
 LOGIN_TASKS: dict[int, asyncio.Task] = {}
-PHONE_LOGIN_DATA: dict[int, dict] = {}
-QR_LOGIN_DATA: dict[int, dict] = {}
 CHAT_CANDIDATES: dict[tuple[int, int], list[dict]] = {}
 CHANNEL_CANDIDATES: dict[tuple[int, int], list[dict]] = {}
 CHANNEL_PENDING_JOIN: dict[tuple[int, int], dict] = {}
@@ -108,10 +106,6 @@ class Flow(StatesGroup):
     runtime_value = State()
     channel_setting_value = State()
     log_chat_id = State()
-    phone_number = State()
-    phone_code = State()
-    phone_password = State()
-    qr_password = State()
     chat_search_query = State()
     chat_join_link = State()
     channel_search_query = State()
@@ -402,6 +396,8 @@ async def reply_screen(m, screen, text, keyboard):
 
 
 async def check_msg(m):
+    if m.chat.type != "private":
+        return False
     if not admin(m.from_user.id if m.from_user else None):
         await m.answer("Доступ закрыт. Проверьте ADMIN_IDS.")
         return False
@@ -409,6 +405,9 @@ async def check_msg(m):
 
 
 async def check_cb(c):
+    if not c.message or c.message.chat.type != "private":
+        await c.answer("Откройте личный чат с ботом.", show_alert=True)
+        return False
     if not admin(c.from_user.id):
         await c.answer("Доступ закрыт", show_alert=True)
         return False

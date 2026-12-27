@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.services.channels import publication_context
 from app.storage.models import AIAgent, AppSetting, ChannelAnalysis, ChannelBinding, ChannelPostState
 from app.workers import channel_monitor as monitor_module
 from app.workers.channel_monitor import ChannelMonitor
@@ -81,7 +82,7 @@ class Harness:
         )
         # Answers are routed by model, in call order.
         self.factory.scalars_by_entity = {
-            "ChannelBinding": [self.binding, self.binding, self.binding],
+            "ChannelBinding": self.binding,
             "ChannelPostState": [None, self.state, self.state, "done"],
             "ChannelAnalysis": [self.analysis, self.analysis],
         }
@@ -120,6 +121,9 @@ class Harness:
         return SimpleNamespace(chats=[self.group], messages=[self.root])
 
     def patch_world(self, monkeypatch, *, analysis_result):
+        self.analysis.suggested_response = analysis_result.suggested_response
+        self.analysis.publication_context = publication_context(self.account, self.binding, self.agent)
+        analysis_result.publication_context = self.analysis.publication_context
         monkeypatch.setattr(monitor_module, "SessionFactory", self.factory)
         monkeypatch.setattr(monitor_module.utils, "get_peer_id", lambda _group: GROUP_PEER_ID)
         monkeypatch.setattr(

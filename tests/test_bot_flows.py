@@ -285,10 +285,13 @@ async def test_cancel_message_preview_drops_pending_body(panel, monkeypatch):
     send = AsyncMock()
     monkeypatch.setattr(screens.account_messages.telegram_management, "send_message_to_chat", send)
     await panel.press("acc:list", "acc:view:1", "acc:sendmessage:1")
-    await panel.state.update_data(manual_message_target="@example")
+    await panel.state.update_data(
+        manual_message_target="@example",
+        manual_message_peer={"title": "Чат", "kind": "личный чат", "peer_id": 101},
+    )
     await panel.state.set_state(core.Flow.manual_message_text)
     await panel.enter("test")
-    assert "acc:sendmessage:confirm:1" in panel.buttons
+    assert any(data.startswith("acc:sendmessage:confirm:1:") for data in panel.buttons)
     assert (await panel.state.get_data())["manual_message_body"] == "test"
     await panel.press(NAV_CANCEL)
     send.assert_not_awaited()

@@ -21,7 +21,9 @@ def test_pre_alembic_database_uses_the_legacy_bridge_once() -> None:
 
 def test_migration_history_has_a_single_head() -> None:
     script = ScriptDirectory.from_config(_alembic_config())
-    assert script.get_heads() == ["0001_baseline"]
+    assert len(script.get_heads()) == 1
+    revisions = [rev.revision for rev in script.walk_revisions()]
+    assert revisions[-2:] == ["0002_operator_controls", "0001_baseline"]
 
 
 def test_models_declare_the_indexes_the_runtime_relies_on() -> None:
