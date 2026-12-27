@@ -17,6 +17,7 @@ from redis.asyncio import Redis
 from telethon import TelegramClient
 
 from app.services.notifications import enqueue_notification
+from app.services.operations import alert_once
 from app.settings import Settings
 from app.storage.models import Account
 
@@ -52,7 +53,11 @@ class WorkerState:
         The outbox commit is the delivery guarantee: Telegram delivery is retried
         asynchronously and survives worker restarts.
         """
-        return await enqueue_notification(self.bot, text, category, self.cfg.log_chat_id)
+        async def send():
+            return await enqueue_notification(self.bot, text, category, self.cfg.log_chat_id)
+        if category == "errors":
+            return await alert_once(self.redis, send, text)
+        return await send()
 
     def background_tasks(self) -> list[asyncio.Task]:
         """Every task this worker owns, for cancellation on shutdown."""

@@ -218,6 +218,7 @@ def main() -> None:
         print(restore_backup(args.archive, args.destination, key=key))
     else:
         from app.settings import get_settings
+        from app.services.operations import mark_session_backup
 
         print(
             create_backup(
@@ -227,6 +228,8 @@ def main() -> None:
                 key=key,
             )
         )
+
+        asyncio.run(mark_session_backup())
 
 
 if __name__ == "__main__":

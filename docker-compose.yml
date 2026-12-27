@@ -105,6 +105,7 @@ services:
           out="/backups/aigopushtg-$$stamp.dump"
           if pg_dump -Fc -f "$$tmp" && test -s "$$tmp" && pg_restore --list "$$tmp" > /dev/null && mv "$$tmp" "$$out"; then
             chmod 600 "$$out"
+            psql -v ON_ERROR_STOP=1 -c "INSERT INTO app_settings(key, value) VALUES ('ops_backup_database', floor(extract(epoch from now()))::bigint::text) ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value"
             find /backups -maxdepth 1 -type f -name 'aigopushtg-*.dump' -mtime +14 -delete
           else
             rm -f "$$tmp"
@@ -178,6 +179,7 @@ services:
       APP_ENV: ${APP_ENV:-production}
       DATABASE_URL: $DATABASE_URL
       API_SECRET_KEY: $API_SECRET_KEY
+      REDIS_URL: $REDIS_URL
     depends_on:
       postgres: {condition: service_healthy}
       migrate: {condition: service_completed_successfully}

@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 import hmac
 
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -6,6 +7,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.settings import get_settings
+from app.services.operations import service_heartbeat
 from app.storage.db import engine, get_session
 from app.storage.models import Account, AIAgent, Persona
 
@@ -16,8 +18,13 @@ settings = get_settings()
 async def lifespan(_: FastAPI):
     cfg = get_settings()
     cfg.validate_production("api")
-    yield
-    await engine.dispose()
+    heartbeat = asyncio.create_task(service_heartbeat("api"))
+    try:
+        yield
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+        await engine.dispose()
 
 
 app = FastAPI(title="AiGoPushTg API", version="0.2.0", lifespan=lifespan)

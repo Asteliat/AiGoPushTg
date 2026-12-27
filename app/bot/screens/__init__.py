@@ -12,6 +12,7 @@ from app.bot.screens import (  # noqa: F401  (importing registers handlers)
     start,
     drafts,
     analytics,
+    operations,
     diagnostics,
     tools,
     profile,
@@ -42,6 +43,7 @@ register = navigation.register_screen
 register("draft:list:", drafts.inbox, r"[0-9]+:(?:all|chat|trigger|channel):[0-9]+")
 register("draft:accounts:", drafts.accounts, r"(?:all|chat|trigger|channel):[0-9]+")
 register("draft:view:", drafts.view, r"[0-9]+(?::[0-9]+:[0-9]+)?")
+register("ops:status", operations.status)
 register("stats:", analytics.overview, r"(1|7|30):(total|accounts|agents|chats):[0-9]+")
 register("nav:settings", settings.settings_cb)
 register("captcha:settings", settings.captcha_settings)

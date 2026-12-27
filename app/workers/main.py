@@ -11,6 +11,7 @@ from redis.asyncio import Redis
 
 from app.services.notifications import dispatch_pending_notifications
 from app.services.analytics import collect
+from app.services.operations import monitor as monitor_health
 from app.settings import get_settings
 from app.workers.challenge_watcher import ChallengeWatcher
 from app.workers.channel_monitor import install_channel_monitor
@@ -76,6 +77,7 @@ async def main() -> None:
     )
     tasks = [
         asyncio.create_task(collect()),
+        asyncio.create_task(monitor_health(worker)),
         asyncio.create_task(manager_loop(worker, connector)),
         asyncio.create_task(notification_dispatcher(worker)),
         asyncio.create_task(draft_dispatcher(worker)),
