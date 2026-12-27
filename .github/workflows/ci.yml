@@ -8,6 +8,14 @@ jobs:
   test:
     runs-on: ubuntu-latest
     services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
       postgres:
         image: postgres:17-alpine
         env:
@@ -29,12 +37,32 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install --upgrade pip
-      - run: pip install -e ".[dev]"
+      - run: pip install -c constraints.txt -e ".[dev]"
+      - name: Validate Compose with example environment
+        run: docker compose --env-file .env.example config --quiet
       - run: ruff check app tests --select F,E9
       - run: pytest -q
-      # The schema is applied on every deploy, so it is applied here too.
-      - name: Apply the database schema
-        run: python -m app.storage.migrate
+      - name: Migrate a fresh database twice and check the schema
+        run: |
+          python -m app.storage.migrate
+          python -m app.storage.migrate
+          python -m scripts.check_services
+      - name: Exercise the pre-Alembic bridge with an existing setting
+        env:
+          PGHOST: localhost
+          PGUSER: aigopushtg
+          PGPASSWORD: ci-password
+          DATABASE_URL: postgresql+asyncpg://aigopushtg:ci-password@localhost:5432/legacy_ci
+        run: |
+          createdb legacy_ci
+          psql -v ON_ERROR_STOP=1 -d legacy_ci <<'SQL'
+          CREATE TABLE app_settings (key varchar(80) PRIMARY KEY, value text NOT NULL);
+          INSERT INTO app_settings VALUES ('dm_reply_probability', '33');
+          SQL
+          python -m app.storage.migrate
+          python -m app.storage.migrate
+          test "$(psql -d legacy_ci -Atc "SELECT value FROM app_settings WHERE key = 'dm_reply_probability'")" = 33
+          psql -v ON_ERROR_STOP=1 -d legacy_ci -c "SELECT activated_at FROM channel_bindings LIMIT 0"
   captcha-solver:
     runs-on: ubuntu-latest
     defaults:
