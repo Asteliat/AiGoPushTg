@@ -149,3 +149,35 @@ def test_channel_decision_rejects_malformed_fields(invalid):
     values = dict(on_topic=True, should_reply=True, summary="ok", response="text")
     with pytest.raises(ValueError):
         ChannelDecision.model_validate({**values, **invalid})
+
+
+async def test_cancel_during_summary_never_announces_or_overwrites_a_new_job(database, monkeypatch):
+    from app.workers import learning
+
+    monkeypatch.setattr(learning, "SessionFactory", database)
+    started = datetime.now(timezone.utc)
+    async with database() as db:
+        account = Account(id=1, telegram_user_id=1, session_path="session", learning_status="training",
+                          learning_started_at=started, learning_chat_ids="[42]", learning_prompt="old")
+        db.add(account)
+        await db.commit()
+        key = learning._key(account)
+    monkeypatch.setattr(learning, "_check_job", AsyncMock(return_value=(account, object())))
+
+    async def cancel_and_restart(**kwargs):
+        async with database() as db:
+            current = await db.get(Account, 1)
+            current.learning_started_at = started + timedelta(minutes=1)
+            await db.commit()
+        return "obsolete"
+
+    monkeypatch.setattr(learning, "summarize_chat_context", cancel_and_restart)
+    redis = AsyncMock()
+    redis.lrange.return_value = ['{"chat_id": 42, "message_id": 1, "text": "test"}']
+    log = AsyncMock()
+    await learning.finalize_learning_buffer(redis=redis, send_log=log, aid=1, key=key, sample_limit=500)
+    redis.delete.assert_awaited_once_with(key)
+    log.assert_not_awaited()
+    async with database() as db:
+        current = await db.get(Account, 1)
+        assert current.learning_status == "training" and current.learning_prompt == "old"

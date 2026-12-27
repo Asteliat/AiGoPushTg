@@ -64,17 +64,18 @@ async def finalize_learning_buffer(*, redis, send_log, aid: int, key: str, sampl
         summary = await summarize_chat_context(
             agent=agent, messages=samples, before_request=verify
         ) if samples else None
-        await _finish(aid, key, summary)
+        applied = await _finish(aid, key, summary)
         status = "Сводка сохранена." if summary else "Нет подходящих сообщений."
     except LearningRevoked:
-        await _finish(aid, key)
+        applied = await _finish(aid, key)
         status = "Разрешение изменилось, буфер удалён."
     except Exception:
         logging.exception("Could not finalize learning for account %s", aid)
-        await _finish(aid, key)
+        applied = await _finish(aid, key)
         status = "Не удалось создать сводку."
     await redis.delete(key)
-    await send_log(f"🧠 Обучение аккаунта #{aid}. {status}", category="learning")
+    if applied:
+        await send_log(f"🧠 Обучение аккаунта #{aid}. {status}", category="learning")
 
 
 async def run_learning(*, redis, send_log, aid: int, client) -> None:
@@ -116,6 +117,7 @@ async def _collect(redis, client, aid, key, chat_ids, sample_limit):
     labels = {chat_id: f"Чат {i}" for i, chat_id in enumerate(chat_ids, 1)}
     had_buffer = bool(await redis.exists(key))
     accepting = True
+    write_lock = asyncio.Lock()
 
     async def capture_training_message(event):
         message = event.message
@@ -132,11 +134,14 @@ async def _collect(redis, client, aid, key, chat_ids, sample_limit):
             "chat": labels[event.chat_id], "text": body[:450],
             "outgoing": bool(message.out), "date": message.date.isoformat() if message.date else "",
         }
-        async with redis.pipeline() as pipe:
-            pipe.lpush(key, json.dumps(item, ensure_ascii=False))
-            pipe.ltrim(key, 0, sample_limit - 1)
-            pipe.expire(key, 7 * 24 * 3600)
-            await pipe.execute()
+        async with write_lock:
+            if not accepting:
+                return
+            async with redis.pipeline() as pipe:
+                pipe.lpush(key, json.dumps(item, ensure_ascii=False))
+                pipe.ltrim(key, 0, sample_limit - 1)
+                pipe.expire(key, 7 * 24 * 3600)
+                await pipe.execute()
 
     client.add_event_handler(capture_training_message, events.NewMessage(chats=chat_ids))
     try:
@@ -145,7 +150,11 @@ async def _collect(redis, client, aid, key, chat_ids, sample_limit):
             for chat_id in chat_ids:
                 if not await active():
                     return
+                scanned = 0
                 async for message in client.iter_messages(chat_id, limit=sample_limit):
+                    scanned += 1
+                    if scanned % 100 == 0 and not await active():
+                        return
                     body = (message.message or "").strip()
                     if not body:
                         continue
@@ -171,3 +180,6 @@ async def _collect(redis, client, aid, key, chat_ids, sample_limit):
     finally:
         accepting = False
         client.remove_event_handler(capture_training_message)
+        # Drain any callback already writing before the caller deletes the buffer.
+        async with write_lock:
+            pass

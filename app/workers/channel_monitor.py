@@ -942,6 +942,9 @@ class ChannelMonitor:
                     current.learning_started_at = None
                     current.learning_agent_id = current.learning_agent_url = None
                     await db.commit()
+                else:
+                    # An operator cancelled the job or started a new one.
+                    return
             await self.send_log(
                 f"Ошибка автообучения канала #{binding_id}. Проверьте настройки ИИ и права на данные.",
                 category="errors",

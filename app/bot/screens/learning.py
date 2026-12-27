@@ -308,7 +308,7 @@ async def acc_learning_confirm(c):
             return
         agent = await db.get(AIAgent, account.ai_agent_id)
         chats = await selected_chats(db, aid)
-        if not (chats and agent and agent.enabled and agent.base_url and read_api_key(agent).strip()):
+        if not (chats and agent and agent.enabled and agent.base_url and agent.model and read_api_key(agent).strip()):
             await c.answer("Сначала выберите чаты и настройте агента.", show_alert=True)
             return
         scope = chat_scope(chats)
