@@ -1,9 +1,17 @@
-# Phone-based Telegram account login
+# Подключение Telegram-аккаунта
 
-The account onboarding menu supports QR and phone-number login, each with direct or configured-proxy connection. Both flows support Telegram two-step verification: after the QR is scanned or the phone code is accepted, the bot prompts for the 2FA password if Telegram requires it.
+Откройте личный чат с ботом. В меню «Аккаунты» выберите «Добавить аккаунт». Для входа по QR-коду подтвердите подключение в Telegram через «Настройки → Устройства → Подключить устройство». QR-код позволяет войти в аккаунт, поэтому не пересылайте его.
 
-For phone login, Telegram sends a one-time code in Telegram or by SMS. If two-step verification is enabled, the bot can accept the second factor in the private chat. The app does not write that value to PostgreSQL or application logs and attempts to delete the incoming message. Telegram message deletion is not guaranteed, and the bot/server owner can access messages sent to the bot. Use this only on a server you trust; for sensitive accounts, prefer a trusted terminal.
+Если Telegram запросил пароль двухэтапной проверки, бот завершает QR-вход и удаляет временную сессию. Никогда не отправляйте код входа и пароль Telegram в чат. Для входа по номеру или с двухэтапной проверкой откройте доверенный терминал на сервере и выполните из папки проекта
 
-Session files are written under the configured data directory with restricted filesystem permissions. Never commit session files or send them to chats.
+```bash
+docker compose run --rm bot python -m app.telegram_gateway.enroll
+```
 
-Newly connected accounts remain AI-disabled and use manual reply mode until the operator explicitly changes their settings.
+Для подключения через SOCKS5 или HTTP добавьте параметр `--proxy`. Команда запросит настройки прокси интерактивно. Чтобы сохранить их в зашифрованном виде, задайте `PROXY_ENCRYPTION_KEY` в окружении приложения.
+
+Введите номер телефона в международном формате. Следуйте подсказкам Telethon в терминале. Проверьте имя и статус аккаунта в итоговом сообщении. Затем откройте «Аккаунты» в боте.
+
+У нового аккаунта выключен ИИ и установлен ручной режим. При повторном входе новая сессия сохраняет прежний статус активности, паузу, настройки ИИ и режимы ответов. Чтобы возобновить работу приостановленного аккаунта, нажмите «Продолжить» в карточке. Выключенный аккаунт включите отдельной кнопкой. Если при входе не задан другой прокси, ранее сохранённый прокси останется у воркера. Удалить его можно через «Профиль и прокси».
+
+Файлы сессий в каталоге `DATA_DIR/sessions` дают доступ к аккаунтам. Не отправляйте их в чат и не добавляйте в Git. После замены сессии проверьте список подключённых устройств в Telegram и завершите старые сеансы, которыми больше не пользуетесь.
