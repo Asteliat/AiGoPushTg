@@ -10,26 +10,33 @@ from app.services.ai_responses import (
     resolve_agent_runtime_override,
     resolve_runtime_override,
 )
-from app.services.secrets import read_api_key
+from app.services.secrets import PREFIX, read_api_key
 from app.services.schedule import schedule_open
 from app.storage.models import Account, AIAgent, AppSetting
 from app.workers.send_policy import chat_reply_allowed
 
 
-def agent_configured(agent: AIAgent) -> bool:
+KEY_NOTICE = "⚠️ Зашифрованный ключ сохранён. Симулятор не проверял его содержимое."
+
+
+def has_encrypted_key(agent: AIAgent | None) -> bool:
+    return bool(agent and (agent.api_key or "").startswith(PREFIX))
+
+
+def agent_configured(agent: AIAgent, *, encrypted_present_only: bool = False) -> bool:
     return bool(
         (agent.model or "").strip()
         and (agent.base_url or "").strip()
-        and read_api_key(agent).strip()
+        and ((encrypted_present_only and has_encrypted_key(agent)) or read_api_key(agent).strip())
     )
 
 
-def account_block(account: Account) -> str | None:
+def account_block(account: Account, *, now=None) -> str | None:
     if not account.enabled:
         return "disabled"
     if account.manual_pause:
         return "paused"
-    if not schedule_open(account):
+    if not schedule_open(account, now):
         return "outside_schedule"
     return None
 

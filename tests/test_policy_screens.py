@@ -37,3 +37,21 @@ async def test_template_saves_only_after_name_and_does_not_apply_on_open(panel):
     assert not any(key.startswith("policy:apply:") for key in panel.buttons)
     await panel.press(NAV_BACK)
     assert "policy:trial:1:templates:1" in panel.buttons
+
+
+async def test_simulator_can_compare_without_persisting_the_proposal_or_case_text(panel):
+    await panel.press("acc:list", "acc:view:1", "diag:sim:1", "policy:home:1", "policy:hours:1")
+    await panel.enter("UTC 1 11:00-17:00")
+    original = next(button for button in panel.buttons if button.startswith("policy:apply:"))
+    await panel.press(next(button for button in panel.buttons if button.startswith("policy:sets:")))
+    await panel.press(next(button for button in panel.buttons if button.startswith("policy:test:")))
+    assert "До\n" in panel.text and "После\n" in panel.text
+    assert "Добрый день!" not in panel.text
+    assert "Добрый день!" not in str(await panel.state.get_data())
+    await panel.press(
+        next(button for button in panel.buttons if button.startswith("policy:review:"))
+    )
+    assert "11:00–17:00" in panel.text
+    assert original not in panel.buttons
+    async with policies.SessionFactory() as db:
+        assert (await db.get(Account, 1)).schedule is None

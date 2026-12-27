@@ -11,6 +11,7 @@ from app.storage.models import AIAgent
 from app.workers import redis_keys
 from app.workers.channel_publication import ChannelSetting, channel_cooldown, channel_probability
 from app.workers.send_policy import cooldown_state
+from app.workers.reply_rules import KEY_NOTICE, agent_configured, has_encrypted_key
 
 
 def _overrides(setting: ChannelSetting, unit: str) -> str:
@@ -64,7 +65,7 @@ async def _timers(redis, account_id: int, channel_id: int) -> str:
     return " ".join(lines) or "Сейчас канал свободен, пауза не действует."
 
 
-async def simulate_channel(db, redis, account, channel) -> str:
+async def simulate_channel(db, redis, account, channel, *, encrypted_present_only=False) -> str:
     """The caller checks account ownership and pause. This route ignores chat reply settings."""
     if not channel.enabled or not channel.reply_enabled:
         return "Комментария не будет. Включите комментарии к новым постам в карточке канала."
@@ -75,7 +76,11 @@ async def simulate_channel(db, redis, account, channel) -> str:
     if not account.ai_agent_id:
         return "Комментария не будет. Назначьте аккаунту ИИ-агента."
     agent = await db.get(AIAgent, account.ai_agent_id)
-    if error := channel_agent_error(agent):
+    limited = encrypted_present_only and has_encrypted_key(agent)
+    if limited:
+        if not agent.enabled or not agent_configured(agent, encrypted_present_only=True):
+            return "Комментария не будет. Проверьте агента, адрес API и модель."
+    elif error := channel_agent_error(agent):
         return f"Комментария не будет. {error}"
 
     probability = channel_probability(account, agent, channel)
@@ -104,6 +109,8 @@ async def simulate_channel(db, redis, account, channel) -> str:
     elif not automatic and cooldown.value:
         lines.append("На черновики пауза не влияет.")
     lines.append(_threshold(account, channel))
+    if limited:
+        lines.append(KEY_NOTICE)
     lines.append(
         "Нужен пост с текстом или фото и доступное обсуждение. Бот проверит обсуждение "
         "и число комментариев в Telegram. Решение ИИ заранее неизвестно."

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
 
 from aiogram import F
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from redis.asyncio import Redis
+from sqlalchemy import select
 
 from app.bot.core import (
     CANCEL,
@@ -24,7 +27,9 @@ from app.bot.core import (
     with_nav,
 )
 from app.services import account_policies as policies
+from app.settings import get_settings
 from app.storage.db import SessionFactory
+from app.storage.models import ChannelBinding, ChatBinding
 
 _DAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
 _LABELS = {
@@ -190,6 +195,7 @@ async def _comparison(state, aid, plan):
             }
         )
         lines.append("\nИзменения вступят в силу только после подтверждения.")
+        rows.append([("🧪 Проверить на примерах", f"policy:sets:{aid}:{nonce}:0")])
         rows.append([("✅ Применить изменения", f"policy:apply:{aid}:{nonce}")])
     else:
         lines.append("Настройки совпадают.")
@@ -248,11 +254,8 @@ async def trial(c, state: FSMContext):
     await edit(c, *await _comparison(state, aid, plan))
 
 
-@router.callback_query(F.data.regexp(r"^policy:apply:[0-9]+:[A-Za-z0-9_-]+$"))
-async def apply(c, state: FSMContext):
-    if not await check_cb(c):
-        return
-    aid, nonce = c.data.split(":")[2:]
+async def _pending(c, state):
+    aid, nonce = c.data.split(":")[2:4]
     pending = (await state.get_data()).get("policy_pending", {})
     if (
         pending.get("aid") != int(aid)
@@ -260,7 +263,134 @@ async def apply(c, state: FSMContext):
         or pending.get("expires", 0) <= time.time()
     ):
         await c.answer("Сравнение устарело. Откройте настройки заново.", show_alert=True)
+        return None
+    return pending
+
+
+async def _sample_cases(db, aid):
+    """Fixed fictional examples. Never read or copy text from the message journal."""
+    examples = []
+    chat = await db.scalar(
+        select(ChatBinding)
+        .where(ChatBinding.account_id == aid, ChatBinding.enabled.is_(True))
+        .order_by(ChatBinding.id)
+        .limit(1)
+    )
+    if chat:
+        examples.append(
+            {
+                "name": f"Пример в чате #{chat.id}",
+                "kind": "chat",
+                "binding_id": chat.id,
+                "incoming": "В какое время вы работаете?",
+                "reply_to_me": chat.chat_id < 0,
+            }
+        )
+    channel = await db.scalar(
+        select(ChannelBinding)
+        .where(
+            ChannelBinding.account_id == aid,
+            ChannelBinding.enabled.is_(True),
+            ChannelBinding.reply_enabled.is_(True),
+        )
+        .order_by(ChannelBinding.id)
+        .limit(1)
+    )
+    if channel:
+        examples.append(
+            {
+                "name": f"Пост канала #{channel.id}",
+                "kind": "channel",
+                "binding_id": channel.id,
+            }
+        )
+    examples.append({"name": "ЛС без привязки", "kind": "private", "incoming": "Добрый день!"})
+    return examples
+
+
+@router.callback_query(F.data.regexp(r"^policy:sets:[0-9]+:[A-Za-z0-9_-]+:[0-9]+$"))
+async def choose_suite(c, state: FSMContext):
+    if not await check_cb(c) or not (proposal := await _pending(c, state)):
         return
+    aid, nonce = proposal["aid"], proposal["nonce"]
+    try:
+        async with SessionFactory() as db:
+            suites = (await policies.get_policies(db, aid))["suites"]
+    except ValueError as exc:
+        await c.answer(str(exc), show_alert=True)
+        return
+    pages = max(1, (len(suites) + 7) // 8)
+    page = min(int(c.data.split(":")[-1]), pages - 1)
+    rows = [[("Типовые примеры", f"policy:test:{aid}:{nonce}:0:0")]]
+    for suite in suites[8 * page : 8 * (page + 1)]:
+        rows.append(
+            [(f"{suite['name']} · {suite['count']}", f"policy:test:{aid}:{nonce}:{suite['id']}:0")]
+        )
+    rows += page_buttons(f"policy:sets:{aid}:{nonce}", page, pages)
+    rows.append([("К изменениям", f"policy:review:{aid}:{nonce}")])
+    await edit(
+        c,
+        "🧪 Примеры для сравнения\n\nВыберите готовый набор или типовые примеры для "
+        "первого активного чата, канала и личных сообщений. Симулятор не вызывает ИИ "
+        "и не отправляет сообщения.",
+        kb(rows),
+    )
+
+
+@router.callback_query(F.data.regexp(r"^policy:test:[0-9]+:[A-Za-z0-9_-]+:[0-9]+:[0-9]+$"))
+@router.callback_query(F.data.regexp(r"^policy:review:[0-9]+:[A-Za-z0-9_-]+$"))
+async def test_changes(c, state: FSMContext):
+    if not await check_cb(c) or not (proposal := await _pending(c, state)):
+        return
+    aid, nonce = proposal["aid"], proposal["nonce"]
+    parts = c.data.split(":")
+    review = parts[1] == "review"
+    await c.answer()
+    try:
+        async with (
+            asyncio.timeout(7),
+            SessionFactory() as db,
+            Redis.from_url(
+                get_settings().redis_url, decode_responses=True, socket_timeout=1
+            ) as redis,
+        ):
+            options = {}
+            if not review:
+                suite, page = map(int, parts[4:6])
+                options = {"suite_id": suite} if suite else {"cases": await _sample_cases(db, aid)}
+            plan = await policies.preview_policy(db, redis, aid, patch=proposal["after"], **options)
+            if plan["revision"] != proposal["revision"]:
+                await state.clear()
+                raise ValueError("Настройки изменились. Сравните их ещё раз.")
+    except (ValueError, TimeoutError) as exc:
+        error = (
+            str(exc) if isinstance(exc, ValueError) else "Проверка заняла слишком много времени."
+        )
+        await edit(c, error, kb([[("К правилам", f"policy:home:{aid}")]]), answer_callback=False)
+        return
+    if review:
+        await edit(c, *await _comparison(state, aid, plan), answer_callback=False)
+        return
+    results = plan["results"]
+    page = min(page, len(results) - 1)
+    entry = results[page]
+    rows = page_buttons(f"policy:test:{aid}:{nonce}:{suite}", page, len(results))
+    rows.append([("Выбрать набор", f"policy:sets:{aid}:{nonce}:0")])
+    rows.append([("К изменениям", f"policy:review:{aid}:{nonce}")])
+    await edit(
+        c,
+        f"🧪 {entry['name']} · {page + 1}/{len(results)}\n\nДо\n{entry['before'][:1750]}"
+        f"\n\nПосле\n{entry['after'][:1750]}",
+        kb(rows),
+        answer_callback=False,
+    )
+
+
+@router.callback_query(F.data.regexp(r"^policy:apply:[0-9]+:[A-Za-z0-9_-]+$"))
+async def apply(c, state: FSMContext):
+    if not await check_cb(c) or not (pending := await _pending(c, state)):
+        return
+    aid = pending["aid"]
     try:
         async with SessionFactory() as db:
             await policies.apply_policy(
