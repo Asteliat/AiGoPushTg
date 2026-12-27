@@ -225,9 +225,15 @@ async def _perform(worker, factory, job):
         sent_id = int(sent.id)
     except Exception:
         await _record(factory, row, "uncertain", error=UNKNOWN)
+        await record_decision(
+            worker.redis, row.account_id, row.chat_id, row.message_id,
+            DecisionTrace("send_error", route=row.kind, agent_id=agent.id),
+        )
         return
     await _record(factory, row, "sent", sent_id=sent_id)
-    trace = DecisionTrace("channel_published" if row.kind == "channel" else "sent", route=row.kind)
+    trace = DecisionTrace(
+        "channel_published" if row.kind == "channel" else "sent", route=row.kind, agent_id=agent.id,
+    )
     await record_decision(worker.redis, row.account_id, row.chat_id, row.message_id, trace)
 
 
